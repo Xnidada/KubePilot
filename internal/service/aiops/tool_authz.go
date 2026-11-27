@@ -2,11 +2,13 @@ package aiops
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/kubepilot/kubepilot/internal/authz"
 	"github.com/kubepilot/kubepilot/internal/model"
+	"gorm.io/gorm"
 )
 
 // ensureToolAccess checks platform role + cluster/namespace grants for a tool call.
@@ -15,13 +17,22 @@ func (s *Service) ensureToolAccess(ctx context.Context, userID, clusterID uint, 
 	if userID == 0 || clusterID == 0 {
 		return fmt.Errorf("missing user or cluster for authorization")
 	}
+	if s.db == nil {
+		return fmt.Errorf("authorization database unavailable")
+	}
 	var user model.User
 	if err := s.db.WithContext(ctx).Select("id", "role_id").First(&user, userID).Error; err != nil {
-		return fmt.Errorf("user not found")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("user not found")
+		}
+		return fmt.Errorf("failed to load user for authorization: %w", err)
 	}
 	var role model.Role
 	if err := s.db.WithContext(ctx).First(&role, user.RoleID).Error; err != nil {
-		return fmt.Errorf("role not found")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("role not found")
+		}
+		return fmt.Errorf("failed to load role for authorization: %w", err)
 	}
 	if role.IsSystem || role.Name == "admin" {
 		return nil

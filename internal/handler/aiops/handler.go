@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -736,8 +737,13 @@ func (h *Handler) AgentChatStream(c *gin.Context) {
 	c.Header("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
+	// Read-only tools run concurrently. Serialize writes because http.ResponseWriter
+	// is not safe for concurrent use and interleaved SSE frames can abort the client.
+	var streamWriteMu sync.Mutex
 	_ = h.service.AgentChatStream(c.Request.Context(), userID.(uint), req.ClusterID, req.ConversationID, req.Message, req.Retry, func(ev aiops.AgentStreamEvent) {
 		data, _ := json.Marshal(ev)
+		streamWriteMu.Lock()
+		defer streamWriteMu.Unlock()
 		fmt.Fprintf(c.Writer, "data: %s\n\n", data)
 		c.Writer.Flush()
 	})
