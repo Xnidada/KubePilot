@@ -3,6 +3,7 @@ package inspection
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -36,6 +37,136 @@ type aiInspectionInput struct {
 	Status    string         `json:"status"`
 	Summary   map[string]int `json:"summary"`
 	Findings  []aiFinding    `json:"findings"`
+}
+
+type aiMarkdownRisk struct {
+	FindingID uint   `json:"finding_id"`
+	Title     string `json:"title"`
+	Impact    string `json:"impact"`
+	Action    string `json:"action"`
+	Priority  string `json:"priority"`
+}
+
+type aiMarkdownCause struct {
+	FindingIDs []uint `json:"finding_ids"`
+	Cause      string `json:"cause"`
+	Confidence string `json:"confidence"`
+}
+
+type aiMarkdownPlan struct {
+	Phase      string   `json:"phase"`
+	Actions    []string `json:"actions"`
+	FindingIDs []uint   `json:"finding_ids"`
+}
+
+type aiMarkdownUnknown struct {
+	Reason   string `json:"reason"`
+	NextStep string `json:"next_step"`
+}
+
+type aiMarkdownDocument struct {
+	Title            string              `json:"title"`
+	ExecutiveSummary string              `json:"executive_summary"`
+	RiskLevel        string              `json:"risk_level"`
+	TopRisks         []aiMarkdownRisk    `json:"top_risks"`
+	RootCauses       []aiMarkdownCause   `json:"root_causes"`
+	Plan             []aiMarkdownPlan    `json:"plan"`
+	Unknowns         []aiMarkdownUnknown `json:"unknowns"`
+	EvidenceNotes    string              `json:"evidence_notes"`
+}
+
+// normalizeAIReportMarkdown accepts both the current Markdown contract and
+// legacy JSON responses, returning one stable format for API consumers and
+// downloads. This also makes previously generated reports render correctly.
+func normalizeAIReportMarkdown(content string) string {
+	content = strings.TrimSpace(content)
+	if strings.HasPrefix(content, "```") {
+		lines := strings.Split(content, "\n")
+		if len(lines) >= 2 {
+			lines = lines[1:]
+			if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "```" {
+				lines = lines[:len(lines)-1]
+			}
+			content = strings.TrimSpace(strings.Join(lines, "\n"))
+		}
+	}
+	if content == "" {
+		return "# AI 巡检报告\n\n报告内容为空。"
+	}
+
+	var document aiMarkdownDocument
+	if err := json.Unmarshal([]byte(content), &document); err != nil {
+		if strings.HasPrefix(content, "#") {
+			return content
+		}
+		return "# AI 巡检报告\n\n" + content
+	}
+	if document.Title == "" {
+		document.Title = "AI 巡检报告"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s\n\n", document.Title)
+	if document.ExecutiveSummary != "" {
+		b.WriteString("## 执行摘要\n\n" + document.ExecutiveSummary + "\n\n")
+	}
+	if document.RiskLevel != "" {
+		fmt.Fprintf(&b, "**风险等级：** `%s`\n\n", document.RiskLevel)
+	}
+	if len(document.TopRisks) > 0 {
+		b.WriteString("## 主要风险\n\n")
+		for _, risk := range document.TopRisks {
+			fmt.Fprintf(&b, "### [%s] %s（finding_id: %d）\n\n", risk.Priority, risk.Title, risk.FindingID)
+			if risk.Impact != "" {
+				b.WriteString("- **影响：** " + risk.Impact + "\n")
+			}
+			if risk.Action != "" {
+				b.WriteString("- **建议：** " + risk.Action + "\n")
+			}
+			b.WriteString("\n")
+		}
+	}
+	if len(document.RootCauses) > 0 {
+		b.WriteString("## 根因分析\n\n")
+		for _, cause := range document.RootCauses {
+			fmt.Fprintf(&b, "- **Finding：** %s；**置信度：** `%s`；**根因：** %s\n", formatFindingIDs(cause.FindingIDs), cause.Confidence, cause.Cause)
+		}
+		b.WriteString("\n")
+	}
+	if len(document.Plan) > 0 {
+		b.WriteString("## 整改计划\n\n")
+		for _, phase := range document.Plan {
+			fmt.Fprintf(&b, "### %s\n\n", phase.Phase)
+			for _, action := range phase.Actions {
+				b.WriteString("- " + action + "\n")
+			}
+			if len(phase.FindingIDs) > 0 {
+				b.WriteString("- **关联 Finding：** " + formatFindingIDs(phase.FindingIDs) + "\n")
+			}
+			b.WriteString("\n")
+		}
+	}
+	if len(document.Unknowns) > 0 {
+		b.WriteString("## 未知项与数据缺口\n\n")
+		for _, unknown := range document.Unknowns {
+			fmt.Fprintf(&b, "- **原因：** %s\n  **下一步：** %s\n", unknown.Reason, unknown.NextStep)
+		}
+		b.WriteString("\n")
+	}
+	if document.EvidenceNotes != "" {
+		b.WriteString("## 证据说明\n\n" + document.EvidenceNotes + "\n")
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func formatFindingIDs(ids []uint) string {
+	if len(ids) == 0 {
+		return "无"
+	}
+	values := make([]string, 0, len(ids))
+	for _, id := range ids {
+		values = append(values, fmt.Sprintf("finding_id: %d", id))
+	}
+	return strings.Join(values, ", ")
 }
 
 // GenerateAIReport queues an evidence-grounded report generation request.
@@ -126,7 +257,7 @@ func (h *InspectionHandler) generateAIReport(reportID uint) {
 		input.Findings = append(input.Findings, aiFinding{ID: result.ID, CheckID: result.CheckID, Severity: result.Severity, Status: result.Status, ResourceType: result.ResourceType, ResourceName: result.ResourceName, Namespace: result.Namespace, Message: result.Message, Evidence: truncate(result.Evidence, 2000), Remediation: result.Remediation, Occurrence: result.Occurrence})
 	}
 	payload, _ := json.Marshal(input)
-	system := `你是企业级 Kubernetes 巡检报告分析器。你只能依据用户提供的结构化巡检结果和 evidence 生成报告，不能猜测集群状态。规则引擎的 pass/fail/warn 是权威结论，你只能解释、排序和提出整改计划。任何结论必须引用 finding_id。请输出严格 JSON，不要 Markdown，格式为：{"title":"","executive_summary":"","risk_level":"critical|high|medium|low|unknown","top_risks":[{"finding_id":0,"title":"","impact":"","action":"","priority":"P0|P1|P2|P3"}],"root_causes":[{"finding_ids":[0],"cause":"","confidence":"high|medium|low"}],"plan":[{"phase":"立即|短期|长期","actions":[""],"finding_ids":[0]}],"unknowns":[{"reason":"","next_step":""}],"evidence_notes":""}`
+	system := `你是企业级 Kubernetes 巡检报告分析器。你只能依据用户提供的结构化巡检结果和 evidence 生成报告，不能猜测集群状态。规则引擎的 pass/fail/warn 是权威结论，你只能解释、排序和提出整改计划。任何结论必须引用 finding_id。请输出纯 Markdown，不要 JSON，不要代码围栏。报告必须包含：# 标题、## 执行摘要、风险等级、主要风险（引用 finding_id）、根因分析、分阶段整改计划、未知项与数据缺口、证据说明。即使所有检查通过，也要明确说明覆盖范围和未检查的数据缺口。`
 	request := &llm.ChatRequest{Messages: []llm.Message{{Role: "system", Content: system}, {Role: "user", Content: "请分析以下巡检数据并生成中文企业级报告：\n" + string(payload)}}}
 	type chatResult struct {
 		response *llm.ChatResponse
@@ -152,15 +283,7 @@ func (h *InspectionHandler) generateAIReport(reportID uint) {
 		h.updateReport(reportID, map[string]interface{}{"ai_status": "failed", "ai_provider": config.Provider, "ai_model": config.Model, "ai_error": err.Error()})
 		return
 	}
-	content := strings.TrimSpace(resp.Content)
-	content = strings.TrimPrefix(content, "```json")
-	content = strings.TrimSuffix(strings.TrimSpace(content), "```")
-	var structured map[string]any
-	if err := json.Unmarshal([]byte(content), &structured); err != nil {
-		structured = map[string]any{"title": "AI 巡检报告", "executive_summary": content, "risk_level": "unknown", "top_risks": []any{}, "root_causes": []any{}, "plan": []any{}, "unknowns": []any{map[string]any{"reason": "模型未返回严格 JSON", "next_step": "请重新生成报告"}}}
-		b, _ := json.Marshal(structured)
-		content = string(b)
-	}
+	content := normalizeAIReportMarkdown(resp.Content)
 	if err := h.db.WithContext(ctx).Model(&model.InspectionReport{}).Where("id = ?", reportID).Updates(map[string]interface{}{"ai_status": "completed", "ai_provider": config.Provider, "ai_model": config.Model, "ai_report": content, "ai_tokens": resp.Usage.TotalTokens, "ai_error": ""}).Error; err != nil {
 		// Keep the report observable even if a partially migrated database rejects
 		// one of the optional AI metadata columns.

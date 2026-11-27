@@ -263,6 +263,46 @@ func (h *InspectionHandler) UpdateRule(c *gin.Context) {
 	response.Success(c, rule)
 }
 
+// UpdateRuleStatus changes only the enabled state of a rule and synchronizes
+// its scheduler entry immediately. Keeping this operation separate from the
+// full rule editor makes status changes safe for quick operational actions.
+func (h *InspectionHandler) UpdateRuleStatus(c *gin.Context) {
+	id := c.Param("id")
+	var rule model.InspectionRule
+	if err := h.db.First(&rule, id).Error; err != nil {
+		response.NotFound(c, "rule not found")
+		return
+	}
+	if !authz.EnsureScope(c, "inspection", "edit", rule.ClusterID, "*") {
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.Enabled == nil {
+		response.BadRequest(c, "enabled is required")
+		return
+	}
+	if err := h.db.Model(&rule).Updates(map[string]interface{}{
+		"enabled": *req.Enabled,
+		"version": rule.Version + 1,
+	}).Error; err != nil {
+		response.InternalError(c, err.Error())
+		return
+	}
+	if err := h.db.First(&rule, rule.ID).Error; err != nil {
+		response.InternalError(c, err.Error())
+		return
+	}
+	if h.scheduler != nil {
+		if err := h.scheduler.Sync(rule); err != nil {
+			response.InternalError(c, "同步巡检调度失败: "+err.Error())
+			return
+		}
+	}
+	response.Success(c, rule)
+}
+
 // DeleteRule 删除巡检规则
 func (h *InspectionHandler) DeleteRule(c *gin.Context) {
 	id := c.Param("id")
@@ -781,6 +821,9 @@ func (h *InspectionHandler) GetReport(c *gin.Context) {
 	}
 	if !authz.EnsureScope(c, "inspection", "view", report.ClusterID, "*") {
 		return
+	}
+	if report.AIReport != "" {
+		report.AIReport = normalizeAIReportMarkdown(report.AIReport)
 	}
 
 	response.Success(c, report)

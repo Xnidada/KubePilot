@@ -421,6 +421,10 @@ export const updateInspectionRule = (id: number, data: Partial<InspectionRule>) 
   return put(`/inspection/rules/${id}`, data)
 }
 
+export const updateInspectionRuleStatus = (id: number, enabled: boolean) => {
+  return put<{ code: number; data: InspectionRule }>(`/inspection/rules/${id}/status`, { enabled })
+}
+
 export const deleteInspectionRule = (id: number) => {
   return del(`/inspection/rules/${id}`)
 }

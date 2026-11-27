@@ -13,6 +13,7 @@ func TestInspectionReportDeletionRoutesRegistered(t *testing.T) {
 	New().RegisterRoutes(&module.Context{Host: &module.Host{}}, router.Group("/api/v1"))
 
 	want := map[string]bool{
+		"PUT /api/v1/inspection/rules/:id/status":       false,
 		"DELETE /api/v1/inspection/reports/:id":        false,
 		"POST /api/v1/inspection/reports/batch-delete": false,
 	}

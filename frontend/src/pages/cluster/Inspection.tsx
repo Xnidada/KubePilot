@@ -28,12 +28,14 @@ import {
   WarningOutlined,
   FileTextOutlined,
   ClearOutlined,
+  DownloadOutlined,
 } from '@ant-design/icons'
 import { getClusterList, Cluster } from '../../api/cluster'
 import {
   listInspectionRules,
   createInspectionRule,
   updateInspectionRule,
+  updateInspectionRuleStatus,
   deleteInspectionRule,
   clearInspectionSchedule,
   runInspection,
@@ -53,6 +55,7 @@ import { useQueryTab } from '../../hooks/useQueryTab'
 import { useInterval } from '../../hooks/useInterval'
 import { ModuleHealthAlert } from '../../components/ModuleHealthAlert'
 import { useAuthStore } from '../../stores/auth'
+import MarkdownRenderer from '../../components/MarkdownRenderer'
 
 const { Title, Text } = Typography
 
@@ -76,6 +79,7 @@ const Inspection: React.FC = () => {
   const [selectedReport, setSelectedReport] = useState<InspectionReport | null>(null)
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [aiLoading, setAiLoading] = useState(false)
+  const [togglingRuleId, setTogglingRuleId] = useState<number | null>(null)
   const [activeTab, setActiveTab] = useQueryTab(INSPECTION_TABS, 'rules')
   const [form] = Form.useForm()
 
@@ -196,11 +200,28 @@ const Inspection: React.FC = () => {
     }
   }
 
+  const handleToggleRule = async (rule: InspectionRule, enabled: boolean) => {
+    setTogglingRuleId(rule.id)
+    try {
+      await updateInspectionRuleStatus(rule.id, enabled)
+      message.success(enabled ? '规则已启用' : '规则已禁用')
+      await fetchRules()
+    } catch (error) {
+      message.error('调整规则状态失败')
+    } finally {
+      setTogglingRuleId(null)
+    }
+  }
+
   const handleViewResults = async (report: InspectionReport) => {
     setSelectedReport(report)
     try {
-      const res = await getInspectionResults(report.id)
-      setResults(res.data || [])
+      const [resultsRes, reportRes] = await Promise.all([
+        getInspectionResults(report.id),
+        getInspectionReport(report.id),
+      ])
+      setResults(resultsRes.data || [])
+      setSelectedReport(reportRes.data)
       setShowResultsModal(true)
     } catch (error) {
       message.error('获取结果失败')
@@ -286,10 +307,16 @@ const Inspection: React.FC = () => {
       title: '状态',
       dataIndex: 'enabled',
       key: 'enabled',
-      render: (enabled: boolean) => (
-        <Tag color={enabled ? 'success' : 'default'}>
-          {enabled ? '启用' : '禁用'}
-        </Tag>
+      render: (enabled: boolean, record: InspectionRule) => (
+        <Space size={6}>
+          <Switch
+            size="small"
+            checked={enabled}
+            loading={togglingRuleId === record.id}
+            onChange={(checked) => handleToggleRule(record, checked)}
+          />
+          <Tag color={enabled ? 'success' : 'default'}>{enabled ? '启用' : '禁用'}</Tag>
+        </Space>
       ),
     },
     {
@@ -421,6 +448,22 @@ const Inspection: React.FC = () => {
     },
     { title: '信息', dataIndex: 'message', key: 'message' },
   ]
+
+  const downloadAIReport = (report: InspectionReport) => {
+    if (!report.ai_report) {
+      message.warning('暂无可下载的 AI 报告')
+      return
+    }
+    const blob = new Blob([report.ai_report], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `kubepilot-inspection-report-${report.id}.md`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
 
   return (
     <div>
@@ -607,8 +650,15 @@ const Inspection: React.FC = () => {
             </Space>
             {selectedReport.error && <div><Text type="danger">失败原因：{selectedReport.error}</Text></div>}
             {selectedReport.ai_status === 'completed' && selectedReport.ai_report && (
-              <Card size="small" title={`AI 巡检报告（${selectedReport.ai_model || '当前模型'}）`} style={{ marginTop: 12 }}>
-                <pre style={{ whiteSpace: 'pre-wrap', maxHeight: 360, overflow: 'auto', margin: 0 }}>{selectedReport.ai_report}</pre>
+              <Card
+                size="small"
+                title={`AI 巡检报告（${selectedReport.ai_model || '当前模型'}）`}
+                style={{ marginTop: 12 }}
+                extra={<Button size="small" icon={<DownloadOutlined />} onClick={() => downloadAIReport(selectedReport)}>下载 Markdown</Button>}
+              >
+                <div style={{ maxHeight: 520, overflow: 'auto' }}>
+                  <MarkdownRenderer content={selectedReport.ai_report} />
+                </div>
               </Card>
             )}
             {selectedReport.ai_error && <div><Text type="danger">AI 报告：{selectedReport.ai_error}</Text></div>}
