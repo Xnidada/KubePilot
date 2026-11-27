@@ -398,6 +398,7 @@ export interface InspectionCheck {
   name: string
   category: string
   resource: string
+  check_type: string
   severity: string
   description: string
   remediation: string

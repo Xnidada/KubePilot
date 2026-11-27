@@ -95,11 +95,11 @@ func (h *InspectionHandler) CreateRule(c *gin.Context) {
 		response.BadRequest(c, "invalid cron schedule: "+err.Error())
 		return
 	}
+	applyCheckDefaults(&rule)
 	if reason := inspectionRuleError(&rule); reason != "" {
 		response.BadRequest(c, reason)
 		return
 	}
-	applyCheckDefaults(&rule)
 
 	rule.Enabled = true
 	if err := h.db.Create(&rule).Error; err != nil {
@@ -235,11 +235,13 @@ func (h *InspectionHandler) UpdateRule(c *gin.Context) {
 		}
 		updates["schedule"] = *req.Schedule
 	}
+	applyCheckDefaults(&candidate)
 	if reason := inspectionRuleError(&candidate); reason != "" {
 		response.BadRequest(c, reason)
 		return
 	}
-	applyCheckDefaults(&candidate)
+	updates["check_id"] = candidate.CheckID
+	updates["check_type"] = candidate.CheckType
 	updates["version"] = rule.Version + 1
 	updates["category"] = candidate.Category
 	updates["severity"] = candidate.Severity
@@ -441,6 +443,24 @@ func (h *InspectionHandler) executeInspection(report *model.InspectionReport, ru
 		results = h.checkDeployments(ctx, client, rule)
 	case "service":
 		results = h.checkServices(ctx, client, rule)
+	case "namespace":
+		results = h.checkNamespaces(ctx, client, rule)
+	case "statefulset":
+		results = h.checkStatefulSets(ctx, client, rule)
+	case "daemonset":
+		results = h.checkDaemonSets(ctx, client, rule)
+	case "ingress":
+		results = h.checkIngresses(ctx, client, rule)
+	case "pvc":
+		results = h.checkPVCs(ctx, client, rule)
+	case "job":
+		results = h.checkJobs(ctx, client, rule)
+	case "cronjob":
+		results = h.checkCronJobs(ctx, client, rule)
+	case "configmap":
+		results = h.checkConfigMaps(ctx, client, rule)
+	case "secret":
+		results = h.checkSecrets(ctx, client, rule)
 	}
 	h.updateReport(report.ID, map[string]interface{}{"phase": "evaluating", "progress": 70})
 	enrichInspectionResults(results, rule)
@@ -467,6 +487,290 @@ func (h *InspectionHandler) executeInspection(report *model.InspectionReport, ru
 	if report.Status != "failed" {
 		h.startAIReport(report.ID)
 	}
+}
+
+func (h *InspectionHandler) checkNamespaces(ctx context.Context, client *k8s.ClusterClient, rule *model.InspectionRule) []model.InspectionResult {
+	namespaces, err := client.Clientset.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return []model.InspectionResult{checkFailure("namespace", "all", "", err)}
+	}
+	results := make([]model.InspectionResult, 0, len(namespaces.Items))
+	for _, namespace := range namespaces.Items {
+		if !namespaceAllowed(rule, namespace.Name) {
+			continue
+		}
+		result := model.InspectionResult{ResourceType: "namespace", ResourceName: namespace.Name, Namespace: namespace.Name}
+		if rule.CheckID == "namespace.quotas" {
+			quotas, quotaErr := client.Clientset.CoreV1().ResourceQuotas(namespace.Name).List(ctx, metav1.ListOptions{})
+			limits, limitErr := client.Clientset.CoreV1().LimitRanges(namespace.Name).List(ctx, metav1.ListOptions{})
+			if quotaErr != nil || limitErr != nil {
+				result.Status = "unknown"
+				result.Message = fmt.Sprintf("无法读取 Namespace 配额策略: quota=%v limit=%v", quotaErr, limitErr)
+			} else if len(quotas.Items) == 0 && len(limits.Items) == 0 {
+				result.Status = "warn"
+				result.Message = "Namespace 未配置 ResourceQuota 或 LimitRange"
+			} else {
+				result.Status = "pass"
+				result.Message = fmt.Sprintf("Namespace 已配置配额策略: ResourceQuota=%d、LimitRange=%d", len(quotas.Items), len(limits.Items))
+			}
+			result.Evidence = formatFindingEvidence("namespace", namespace.Name, namespace.Name, result.Message, map[string]any{"phase": namespace.Status.Phase, "resource_quotas": len(quotas.Items), "limit_ranges": len(limits.Items)})
+		} else if namespace.Status.Phase == corev1.NamespaceActive {
+			result.Status = "pass"
+			result.Message = "Namespace Active"
+			result.Evidence = formatFindingEvidence("namespace", namespace.Name, namespace.Name, result.Message, map[string]any{"phase": namespace.Status.Phase})
+		} else {
+			result.Status = "warn"
+			result.Message = fmt.Sprintf("Namespace 状态为 %s", namespace.Status.Phase)
+			result.Evidence = formatFindingEvidence("namespace", namespace.Name, namespace.Name, result.Message, map[string]any{"phase": namespace.Status.Phase, "deletion_timestamp": namespace.DeletionTimestamp})
+		}
+		results = append(results, result)
+	}
+	return results
+}
+
+func (h *InspectionHandler) checkStatefulSets(ctx context.Context, client *k8s.ClusterClient, rule *model.InspectionRule) []model.InspectionResult {
+	items, err := client.Clientset.AppsV1().StatefulSets("").List(ctx, metav1.ListOptions{LabelSelector: rule.Labels})
+	if err != nil {
+		return []model.InspectionResult{checkFailure("statefulset", "all", "", err)}
+	}
+	results := make([]model.InspectionResult, 0, len(items.Items))
+	for _, item := range items.Items {
+		if !namespaceAllowed(rule, item.Namespace) {
+			continue
+		}
+		desired := int32(1)
+		if item.Spec.Replicas != nil {
+			desired = *item.Spec.Replicas
+		}
+		result := model.InspectionResult{ResourceType: "statefulset", ResourceName: item.Name, Namespace: item.Namespace}
+		if desired == item.Status.ReadyReplicas && desired == item.Status.CurrentReplicas && desired == item.Status.UpdatedReplicas {
+			result.Status = "pass"
+			result.Message = fmt.Sprintf("StatefulSet 副本已就绪: %d/%d", item.Status.ReadyReplicas, desired)
+		} else {
+			result.Status = "fail"
+			result.Message = fmt.Sprintf("StatefulSet 未就绪: ready=%d current=%d updated=%d desired=%d", item.Status.ReadyReplicas, item.Status.CurrentReplicas, item.Status.UpdatedReplicas, desired)
+		}
+		result.Evidence = formatFindingEvidence("statefulset", item.Name, item.Namespace, result.Message, map[string]any{"desired": desired, "ready": item.Status.ReadyReplicas, "current": item.Status.CurrentReplicas, "updated": item.Status.UpdatedReplicas})
+		results = append(results, result)
+	}
+	return results
+}
+
+func (h *InspectionHandler) checkDaemonSets(ctx context.Context, client *k8s.ClusterClient, rule *model.InspectionRule) []model.InspectionResult {
+	items, err := client.Clientset.AppsV1().DaemonSets("").List(ctx, metav1.ListOptions{LabelSelector: rule.Labels})
+	if err != nil {
+		return []model.InspectionResult{checkFailure("daemonset", "all", "", err)}
+	}
+	results := make([]model.InspectionResult, 0, len(items.Items))
+	for _, item := range items.Items {
+		if !namespaceAllowed(rule, item.Namespace) {
+			continue
+		}
+		result := model.InspectionResult{ResourceType: "daemonset", ResourceName: item.Name, Namespace: item.Namespace}
+		if item.Status.DesiredNumberScheduled == item.Status.NumberReady && item.Status.UpdatedNumberScheduled == item.Status.DesiredNumberScheduled && item.Status.NumberAvailable == item.Status.DesiredNumberScheduled {
+			result.Status = "pass"
+			result.Message = fmt.Sprintf("DaemonSet 已覆盖并就绪: %d/%d", item.Status.NumberReady, item.Status.DesiredNumberScheduled)
+		} else {
+			result.Status = "fail"
+			result.Message = fmt.Sprintf("DaemonSet 未完成发布: ready=%d updated=%d available=%d desired=%d", item.Status.NumberReady, item.Status.UpdatedNumberScheduled, item.Status.NumberAvailable, item.Status.DesiredNumberScheduled)
+		}
+		result.Evidence = formatFindingEvidence("daemonset", item.Name, item.Namespace, result.Message, map[string]any{"desired": item.Status.DesiredNumberScheduled, "ready": item.Status.NumberReady, "updated": item.Status.UpdatedNumberScheduled, "available": item.Status.NumberAvailable})
+		results = append(results, result)
+	}
+	return results
+}
+
+func (h *InspectionHandler) checkIngresses(ctx context.Context, client *k8s.ClusterClient, rule *model.InspectionRule) []model.InspectionResult {
+	items, err := client.Clientset.NetworkingV1().Ingresses("").List(ctx, metav1.ListOptions{LabelSelector: rule.Labels})
+	if err != nil {
+		return []model.InspectionResult{checkFailure("ingress", "all", "", err)}
+	}
+	results := make([]model.InspectionResult, 0, len(items.Items))
+	for _, item := range items.Items {
+		if !namespaceAllowed(rule, item.Namespace) {
+			continue
+		}
+		result := model.InspectionResult{ResourceType: "ingress", ResourceName: item.Name, Namespace: item.Namespace}
+		hosts := make([]string, 0)
+		for _, ruleSpec := range item.Spec.Rules {
+			hosts = append(hosts, ruleSpec.Host)
+		}
+		if rule.CheckID == "ingress.tls" {
+			tlsHosts := make(map[string]bool)
+			for _, tls := range item.Spec.TLS {
+				for _, host := range tls.Hosts {
+					tlsHosts[host] = true
+				}
+			}
+			missing := make([]string, 0)
+			for _, host := range hosts {
+				if host != "" && !tlsHosts[host] {
+					missing = append(missing, host)
+				}
+			}
+			if len(hosts) == 0 || len(missing) > 0 {
+				result.Status = "warn"
+				result.Message = fmt.Sprintf("Ingress 存在未覆盖 TLS 的域名: %s", strings.Join(missing, ","))
+			} else {
+				result.Status = "pass"
+				result.Message = fmt.Sprintf("Ingress TLS 已覆盖 %d 个域名", len(hosts))
+			}
+			result.Evidence = formatFindingEvidence("ingress", item.Name, item.Namespace, result.Message, map[string]any{"hosts": hosts, "tls_hosts": tlsHosts})
+		} else {
+			missingServices := make([]string, 0)
+			for _, ruleSpec := range item.Spec.Rules {
+				if ruleSpec.HTTP == nil {
+					continue
+				}
+				for _, path := range ruleSpec.HTTP.Paths {
+					if path.Backend.Service == nil {
+						continue
+					}
+					if _, serviceErr := client.Clientset.CoreV1().Services(item.Namespace).Get(ctx, path.Backend.Service.Name, metav1.GetOptions{}); serviceErr != nil {
+						missingServices = append(missingServices, path.Backend.Service.Name)
+					}
+				}
+			}
+			if len(missingServices) > 0 || len(item.Spec.Rules) == 0 {
+				result.Status = "fail"
+				result.Message = fmt.Sprintf("Ingress 后端 Service 不完整: %s", strings.Join(missingServices, ","))
+			} else {
+				result.Status = "pass"
+				result.Message = "Ingress 规则引用的后端 Service 均存在"
+			}
+			result.Evidence = formatFindingEvidence("ingress", item.Name, item.Namespace, result.Message, map[string]any{"hosts": hosts, "rule_count": len(item.Spec.Rules), "missing_services": missingServices})
+		}
+		results = append(results, result)
+	}
+	return results
+}
+
+func (h *InspectionHandler) checkPVCs(ctx context.Context, client *k8s.ClusterClient, rule *model.InspectionRule) []model.InspectionResult {
+	items, err := client.Clientset.CoreV1().PersistentVolumeClaims("").List(ctx, metav1.ListOptions{LabelSelector: rule.Labels})
+	if err != nil {
+		return []model.InspectionResult{checkFailure("pvc", "all", "", err)}
+	}
+	results := make([]model.InspectionResult, 0, len(items.Items))
+	for _, item := range items.Items {
+		if !namespaceAllowed(rule, item.Namespace) {
+			continue
+		}
+		result := model.InspectionResult{ResourceType: "pvc", ResourceName: item.Name, Namespace: item.Namespace}
+		switch item.Status.Phase {
+		case corev1.ClaimBound:
+			result.Status, result.Message = "pass", "PVC 已绑定 PV"
+		case corev1.ClaimPending:
+			result.Status, result.Message = "warn", "PVC 仍处于 Pending"
+		default:
+			result.Status, result.Message = "fail", fmt.Sprintf("PVC 状态异常: %s", item.Status.Phase)
+		}
+		result.Evidence = formatFindingEvidence("pvc", item.Name, item.Namespace, result.Message, map[string]any{"phase": item.Status.Phase, "storage_class": item.Spec.StorageClassName, "volume_name": item.Spec.VolumeName})
+		results = append(results, result)
+	}
+	return results
+}
+
+func (h *InspectionHandler) checkJobs(ctx context.Context, client *k8s.ClusterClient, rule *model.InspectionRule) []model.InspectionResult {
+	items, err := client.Clientset.BatchV1().Jobs("").List(ctx, metav1.ListOptions{LabelSelector: rule.Labels})
+	if err != nil {
+		return []model.InspectionResult{checkFailure("job", "all", "", err)}
+	}
+	results := make([]model.InspectionResult, 0, len(items.Items))
+	for _, item := range items.Items {
+		if !namespaceAllowed(rule, item.Namespace) {
+			continue
+		}
+		completions := int32(1)
+		if item.Spec.Completions != nil {
+			completions = *item.Spec.Completions
+		}
+		result := model.InspectionResult{ResourceType: "job", ResourceName: item.Name, Namespace: item.Namespace}
+		if item.Status.Failed > 0 {
+			result.Status = "fail"
+			result.Message = fmt.Sprintf("Job 失败次数 %d，成功 %d/%d", item.Status.Failed, item.Status.Succeeded, completions)
+		} else if item.Status.Succeeded >= completions {
+			result.Status = "pass"
+			result.Message = fmt.Sprintf("Job 已完成: %d/%d", item.Status.Succeeded, completions)
+		} else {
+			result.Status = "warn"
+			result.Message = fmt.Sprintf("Job 尚未完成: active=%d，成功 %d/%d", item.Status.Active, item.Status.Succeeded, completions)
+		}
+		result.Evidence = formatFindingEvidence("job", item.Name, item.Namespace, result.Message, map[string]any{"active": item.Status.Active, "succeeded": item.Status.Succeeded, "failed": item.Status.Failed, "completions": completions})
+		results = append(results, result)
+	}
+	return results
+}
+
+func (h *InspectionHandler) checkCronJobs(ctx context.Context, client *k8s.ClusterClient, rule *model.InspectionRule) []model.InspectionResult {
+	items, err := client.Clientset.BatchV1().CronJobs("").List(ctx, metav1.ListOptions{LabelSelector: rule.Labels})
+	if err != nil {
+		return []model.InspectionResult{checkFailure("cronjob", "all", "", err)}
+	}
+	results := make([]model.InspectionResult, 0, len(items.Items))
+	for _, item := range items.Items {
+		if !namespaceAllowed(rule, item.Namespace) {
+			continue
+		}
+		result := model.InspectionResult{ResourceType: "cronjob", ResourceName: item.Name, Namespace: item.Namespace}
+		if item.Spec.Suspend != nil && *item.Spec.Suspend {
+			result.Status, result.Message = "warn", "CronJob 已暂停"
+		} else if strings.TrimSpace(item.Spec.Schedule) == "" {
+			result.Status, result.Message = "fail", "CronJob 没有有效调度表达式"
+		} else if item.Status.LastScheduleTime == nil {
+			result.Status, result.Message = "warn", "CronJob 尚未有执行记录"
+		} else {
+			result.Status, result.Message = "pass", "CronJob 调度正常且存在执行记录"
+		}
+		result.Evidence = formatFindingEvidence("cronjob", item.Name, item.Namespace, result.Message, map[string]any{"schedule": item.Spec.Schedule, "suspend": item.Spec.Suspend, "last_schedule_time": item.Status.LastScheduleTime})
+		results = append(results, result)
+	}
+	return results
+}
+
+func (h *InspectionHandler) checkConfigMaps(ctx context.Context, client *k8s.ClusterClient, rule *model.InspectionRule) []model.InspectionResult {
+	items, err := client.Clientset.CoreV1().ConfigMaps("").List(ctx, metav1.ListOptions{LabelSelector: rule.Labels})
+	if err != nil {
+		return []model.InspectionResult{checkFailure("configmap", "all", "", err)}
+	}
+	results := make([]model.InspectionResult, 0, len(items.Items))
+	for _, item := range items.Items {
+		if !namespaceAllowed(rule, item.Namespace) {
+			continue
+		}
+		keys := len(item.Data) + len(item.BinaryData)
+		result := model.InspectionResult{ResourceType: "configmap", ResourceName: item.Name, Namespace: item.Namespace}
+		if keys == 0 {
+			result.Status, result.Message = "warn", "ConfigMap 没有配置数据"
+		} else {
+			result.Status, result.Message = "pass", fmt.Sprintf("ConfigMap 包含 %d 个配置 key", keys)
+		}
+		result.Evidence = formatFindingEvidence("configmap", item.Name, item.Namespace, result.Message, map[string]any{"keys": keys, "immutable": item.Immutable})
+		results = append(results, result)
+	}
+	return results
+}
+
+func (h *InspectionHandler) checkSecrets(ctx context.Context, client *k8s.ClusterClient, rule *model.InspectionRule) []model.InspectionResult {
+	items, err := client.Clientset.CoreV1().Secrets("").List(ctx, metav1.ListOptions{LabelSelector: rule.Labels})
+	if err != nil {
+		return []model.InspectionResult{checkFailure("secret", "all", "", err)}
+	}
+	results := make([]model.InspectionResult, 0, len(items.Items))
+	for _, item := range items.Items {
+		if !namespaceAllowed(rule, item.Namespace) {
+			continue
+		}
+		keys := len(item.Data)
+		result := model.InspectionResult{ResourceType: "secret", ResourceName: item.Name, Namespace: item.Namespace}
+		if keys == 0 {
+			result.Status, result.Message = "warn", "Secret 没有数据 key"
+		} else {
+			result.Status, result.Message = "pass", fmt.Sprintf("Secret 包含 %d 个数据 key（值未读取）", keys)
+		}
+		result.Evidence = formatFindingEvidence("secret", item.Name, item.Namespace, result.Message, map[string]any{"type": item.Type, "keys": keys})
+		results = append(results, result)
+	}
+	return results
 }
 
 func summarizeInspectionResults(results []model.InspectionResult) (status string, passed, failed, warnings int, reason string) {
@@ -771,10 +1075,14 @@ func inspectionRuleError(rule *model.InspectionRule) string {
 		return "条件/阈值巡检尚未实现，未执行检查"
 	}
 	if rule.CheckType != "" && rule.CheckType != "status" {
-		return fmt.Sprintf("检查类型 %q 尚未实现，未执行检查", rule.CheckType)
+		switch strings.ToLower(strings.TrimSpace(rule.CheckType)) {
+		case "health", "capacity", "security", "network", "storage", "availability", "configuration", "rollout":
+		default:
+			return fmt.Sprintf("检查类型 %q 尚未实现，未执行检查", rule.CheckType)
+		}
 	}
 	switch rule.Resource {
-	case "node", "pod", "deployment", "service":
+	case "node", "pod", "deployment", "service", "namespace", "statefulset", "daemonset", "ingress", "pvc", "job", "cronjob", "configmap", "secret":
 		if strings.TrimSpace(rule.CheckID) != "" {
 			check, ok := builtinCheck(rule.CheckID)
 			if !ok {
@@ -782,6 +1090,9 @@ func inspectionRuleError(rule *model.InspectionRule) string {
 			}
 			if check.Resource != rule.Resource {
 				return fmt.Sprintf("检查 %q 不适用于资源 %q", rule.CheckID, rule.Resource)
+			}
+			if rule.CheckType != "" && rule.CheckType != "status" && strings.ToLower(strings.TrimSpace(rule.CheckType)) != check.CheckType {
+				return fmt.Sprintf("检查类型 %q 与检查控制项 %q 不匹配", rule.CheckType, rule.CheckID)
 			}
 		}
 		return ""

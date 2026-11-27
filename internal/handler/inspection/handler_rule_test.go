@@ -33,6 +33,32 @@ func TestInspectionRuleErrorNeverAcceptsUnimplementedChecks(t *testing.T) {
 	}
 }
 
+func TestBuiltinChecksCoverExpandedResourcesAndTypes(t *testing.T) {
+	if len(builtinChecks) < 20 {
+		t.Fatalf("expected expanded inspection catalog, got %d checks", len(builtinChecks))
+	}
+	wantResources := map[string]bool{
+		"node": true, "pod": true, "deployment": true, "statefulset": true,
+		"daemonset": true, "service": true, "ingress": true, "namespace": true,
+		"pvc": true, "job": true, "cronjob": true, "configmap": true, "secret": true,
+	}
+	seenResources := make(map[string]bool)
+	for _, check := range builtinChecks {
+		seenResources[check.Resource] = true
+		if check.CheckType == "" {
+			t.Errorf("check %s has no check type", check.ID)
+		}
+		if reason := inspectionRuleError(&model.InspectionRule{Resource: check.Resource, CheckID: check.ID, CheckType: check.CheckType}); reason != "" {
+			t.Errorf("built-in check %s rejected: %s", check.ID, reason)
+		}
+	}
+	for resource := range wantResources {
+		if !seenResources[resource] {
+			t.Errorf("resource %s missing from catalog", resource)
+		}
+	}
+}
+
 func TestInspectionResultsDoNotFalselyPass(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

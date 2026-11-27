@@ -27,6 +27,24 @@ func applyCheckDefaults(rule *model.InspectionRule) {
 			rule.CheckID = "deployment.rollout"
 		case "service":
 			rule.CheckID = "service.backends"
+		case "namespace":
+			rule.CheckID = "namespace.health"
+		case "statefulset":
+			rule.CheckID = "statefulset.rollout"
+		case "daemonset":
+			rule.CheckID = "daemonset.rollout"
+		case "ingress":
+			rule.CheckID = "ingress.backends"
+		case "pvc":
+			rule.CheckID = "pvc.health"
+		case "job":
+			rule.CheckID = "job.completion"
+		case "cronjob":
+			rule.CheckID = "cronjob.schedule"
+		case "configmap":
+			rule.CheckID = "configmap.health"
+		case "secret":
+			rule.CheckID = "secret.health"
 		}
 	}
 	if check, ok := builtinCheck(rule.CheckID); ok {
@@ -38,6 +56,9 @@ func applyCheckDefaults(rule *model.InspectionRule) {
 		}
 		if strings.TrimSpace(rule.Remediation) == "" {
 			rule.Remediation = check.Remediation
+		}
+		if strings.TrimSpace(rule.CheckType) == "" || rule.CheckType == "status" {
+			rule.CheckType = check.CheckType
 		}
 	}
 	if !validSeverity(rule.Severity) {

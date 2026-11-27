@@ -61,6 +61,32 @@ const { Title, Text } = Typography
 
 const INSPECTION_TABS = ['rules', 'reports'] as const
 const REFRESH_MS = 10000
+const RESOURCE_OPTIONS = [
+  { label: '节点 (Node)', value: 'node' },
+  { label: 'Pod', value: 'pod' },
+  { label: 'Deployment', value: 'deployment' },
+  { label: 'StatefulSet', value: 'statefulset' },
+  { label: 'DaemonSet', value: 'daemonset' },
+  { label: 'Service', value: 'service' },
+  { label: 'Ingress', value: 'ingress' },
+  { label: 'Namespace', value: 'namespace' },
+  { label: 'PersistentVolumeClaim (PVC)', value: 'pvc' },
+  { label: 'Job', value: 'job' },
+  { label: 'CronJob', value: 'cronjob' },
+  { label: 'ConfigMap', value: 'configmap' },
+  { label: 'Secret', value: 'secret' },
+]
+const CHECK_TYPE_LABELS: Record<string, string> = {
+  status: '状态（兼容旧规则）',
+  health: '健康状态',
+  capacity: '容量与资源',
+  security: '安全基线',
+  network: '网络连通性',
+  storage: '存储状态',
+  availability: '可用性与调度',
+  configuration: '配置完整性',
+  rollout: '发布与副本',
+}
 
 const Inspection: React.FC = () => {
   const [clusters, setClusters] = useState<Cluster[]>([])
@@ -140,7 +166,7 @@ const Inspection: React.FC = () => {
   const handleCreate = () => {
     setEditingRule(null)
     form.resetFields()
-    form.setFieldsValue({ cluster_id: selectedCluster, resource: 'node', check_type: 'status' })
+    form.setFieldsValue({ cluster_id: selectedCluster, resource: 'node', check_type: 'health' })
     setShowRuleModal(true)
   }
 
@@ -587,18 +613,33 @@ const Inspection: React.FC = () => {
             <Input.TextArea placeholder="输入规则描述" />
           </Form.Item>
           <Form.Item name="resource" label="检查资源" rules={[{ required: true }]}>
-            <Select
-              options={[
-                { label: '节点 (Node)', value: 'node' },
-                { label: 'Pod', value: 'pod' },
-                { label: 'Deployment', value: 'deployment' },
-                { label: 'Service', value: 'service' },
-                { label: '自定义（尚未实现）', value: 'custom', disabled: true },
-              ]}
-            />
+            <Select options={RESOURCE_OPTIONS} showSearch optionFilterProp="label" />
           </Form.Item>
-          <Form.Item name="check_id" label="检查控制项">
-            <Select allowClear options={checks.filter((check) => !form.getFieldValue('resource') || check.resource === form.getFieldValue('resource')).map((check) => ({ label: `${check.name} (${check.id})`, value: check.id }))} />
+          <Form.Item noStyle shouldUpdate={(previous, current) => previous.resource !== current.resource}>
+            {({ getFieldValue }) => {
+              const resource = getFieldValue('resource')
+              const resourceChecks = checks.filter((check) => !resource || check.resource === resource)
+              const typeValues = Array.from(new Set(resourceChecks.map((check) => check.check_type).filter(Boolean)))
+              const typeOptions = (typeValues.length > 0 ? typeValues : Object.keys(CHECK_TYPE_LABELS))
+                .map((value) => ({ label: CHECK_TYPE_LABELS[value] || value, value }))
+              return <>
+                <Form.Item name="check_id" label="检查控制项">
+                  <Select
+                    allowClear
+                    showSearch
+                    optionFilterProp="label"
+                    options={resourceChecks.map((check) => ({ label: `${check.name} (${check.id})`, value: check.id }))}
+                    onChange={(checkID) => {
+                      const selected = resourceChecks.find((check) => check.id === checkID)
+                      if (selected?.check_type) form.setFieldValue('check_type', selected.check_type)
+                    }}
+                  />
+                </Form.Item>
+                <Form.Item name="check_type" label="检查类型" rules={[{ required: true }]}>
+                  <Select options={typeOptions} />
+                </Form.Item>
+              </>
+            }}
           </Form.Item>
           <Form.Item name="severity" label="严重级别">
             <Select options={[{ label: '严重', value: 'critical' }, { label: '高', value: 'high' }, { label: '中', value: 'medium' }, { label: '低', value: 'low' }, { label: '信息', value: 'info' }]} />
@@ -608,15 +649,6 @@ const Inspection: React.FC = () => {
           </Form.Item>
           <Form.Item name="labels" label="标签选择器">
             <Input placeholder="例如 app=my-service" />
-          </Form.Item>
-          <Form.Item name="check_type" label="检查类型">
-            <Select
-              options={[
-                { label: '状态检查', value: 'status' },
-                { label: '资源使用（尚未实现）', value: 'resource', disabled: true },
-                { label: '自定义脚本（尚未实现）', value: 'custom', disabled: true },
-              ]}
-            />
           </Form.Item>
           <Form.Item name="schedule" label="调度（Cron 表达式，留空为手动）">
             <Input placeholder="例如: 0 */6 * * * (每6小时)" />
