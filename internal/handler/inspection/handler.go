@@ -11,28 +11,45 @@ import (
 	"github.com/kubepilot/kubepilot/internal/k8s"
 	"github.com/kubepilot/kubepilot/internal/model"
 	"github.com/kubepilot/kubepilot/internal/pkg/response"
+	"go.uber.org/zap"
 	"gorm.io/gorm"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // InspectionHandler 集群巡检处理器
 type InspectionHandler struct {
-	db        *gorm.DB
-	scheduler *Scheduler
+	db         *gorm.DB
+	scheduler  *Scheduler
+	encryptKey string
+	logger     *zap.Logger
 }
 
 func NewInspectionHandler(db *gorm.DB, scheduler ...*Scheduler) *InspectionHandler {
-	h := &InspectionHandler{db: db}
+	h := &InspectionHandler{db: db, logger: zap.NewNop()}
 	if len(scheduler) > 0 {
 		h.scheduler = scheduler[0]
 	}
 	return h
 }
 
+// SetLogger attaches the module logger used by asynchronous inspection work.
+func (h *InspectionHandler) SetLogger(logger *zap.Logger) {
+	if logger != nil {
+		h.logger = logger
+	}
+}
+
 // SetScheduler attaches the cron scheduler used by the inspection module.
 func (h *InspectionHandler) SetScheduler(scheduler *Scheduler) {
 	h.scheduler = scheduler
+}
+
+// SetEncryptKey allows the inspection AI report worker to reuse the encrypted
+// LLM configuration managed by the AIOps module.
+func (h *InspectionHandler) SetEncryptKey(key string) {
+	h.encryptKey = key
 }
 
 // ListRules 获取巡检规则列表
@@ -50,6 +67,17 @@ func (h *InspectionHandler) ListRules(c *gin.Context) {
 	}
 
 	response.Success(c, rules)
+}
+
+// ListChecks exposes the versioned built-in controls so a profile can be
+// composed without accepting arbitrary executable scripts.
+func (h *InspectionHandler) ListChecks(c *gin.Context) {
+	resource := c.Query("resource")
+	if strings.TrimSpace(resource) == "" {
+		response.Success(c, builtinChecks)
+		return
+	}
+	response.Success(c, checksForResource(resource))
 }
 
 // CreateRule 创建巡检规则
@@ -71,6 +99,7 @@ func (h *InspectionHandler) CreateRule(c *gin.Context) {
 		response.BadRequest(c, reason)
 		return
 	}
+	applyCheckDefaults(&rule)
 
 	rule.Enabled = true
 	if err := h.db.Create(&rule).Error; err != nil {
@@ -124,6 +153,13 @@ func (h *InspectionHandler) UpdateRule(c *gin.Context) {
 		Condition   *string `json:"condition"`
 		Threshold   *string `json:"threshold"`
 		Script      *string `json:"script"`
+		CheckID     *string `json:"check_id"`
+		Category    *string `json:"category"`
+		Severity    *string `json:"severity"`
+		Namespaces  *string `json:"namespaces"`
+		Labels      *string `json:"labels"`
+		Remediation *string `json:"remediation"`
+		Owner       *string `json:"owner"`
 		Enabled     *bool   `json:"enabled"`
 		// Schedule: omit = no change; "" = clear (manual-only); non-empty = set cron.
 		Schedule *string `json:"schedule"`
@@ -161,6 +197,34 @@ func (h *InspectionHandler) UpdateRule(c *gin.Context) {
 		candidate.Script = *req.Script
 		updates["script"] = *req.Script
 	}
+	if req.CheckID != nil {
+		candidate.CheckID = *req.CheckID
+		updates["check_id"] = *req.CheckID
+	}
+	if req.Category != nil {
+		candidate.Category = *req.Category
+		updates["category"] = *req.Category
+	}
+	if req.Severity != nil {
+		candidate.Severity = *req.Severity
+		updates["severity"] = *req.Severity
+	}
+	if req.Namespaces != nil {
+		candidate.Namespaces = *req.Namespaces
+		updates["namespaces"] = *req.Namespaces
+	}
+	if req.Labels != nil {
+		candidate.Labels = *req.Labels
+		updates["labels"] = *req.Labels
+	}
+	if req.Remediation != nil {
+		candidate.Remediation = *req.Remediation
+		updates["remediation"] = *req.Remediation
+	}
+	if req.Owner != nil {
+		candidate.Owner = *req.Owner
+		updates["owner"] = *req.Owner
+	}
 	if req.Enabled != nil {
 		updates["enabled"] = *req.Enabled
 	}
@@ -175,6 +239,11 @@ func (h *InspectionHandler) UpdateRule(c *gin.Context) {
 		response.BadRequest(c, reason)
 		return
 	}
+	applyCheckDefaults(&candidate)
+	updates["version"] = rule.Version + 1
+	updates["category"] = candidate.Category
+	updates["severity"] = candidate.Severity
+	updates["remediation"] = candidate.Remediation
 
 	if err := h.db.Model(&rule).Updates(updates).Error; err != nil {
 		response.InternalError(c, err.Error())
@@ -258,7 +327,13 @@ func (h *InspectionHandler) RunInspection(c *gin.Context) {
 		RuleID:    rule.ID,
 		ClusterID: rule.ClusterID,
 		Status:    "running",
+		Trigger:   "manual",
+		Phase:     "queued",
+		AIStatus:  "pending",
 		StartedAt: time.Now(),
+	}
+	if uid := c.GetUint("user_id"); uid > 0 {
+		report.StartedBy = uid
 	}
 	if err := h.db.Create(&report).Error; err != nil {
 		response.InternalError(c, "创建巡检报告失败: "+err.Error())
@@ -280,6 +355,9 @@ func (h *InspectionHandler) RunScheduledInspection(rule *model.InspectionRule) {
 		RuleID:    rule.ID,
 		ClusterID: rule.ClusterID,
 		Status:    "running",
+		Trigger:   "schedule",
+		Phase:     "queued",
+		AIStatus:  "pending",
 		StartedAt: time.Now(),
 	}
 	if err := h.db.Create(&report).Error; err != nil {
@@ -290,6 +368,7 @@ func (h *InspectionHandler) RunScheduledInspection(rule *model.InspectionRule) {
 
 // executeInspection 执行巡检逻辑
 func (h *InspectionHandler) executeInspection(report *model.InspectionReport, rule *model.InspectionRule) {
+	h.updateReport(report.ID, map[string]interface{}{"phase": "validating", "progress": 5})
 	if reason := inspectionRuleError(rule); reason != "" {
 		report.Status = "failed"
 		report.Error = reason
@@ -308,7 +387,9 @@ func (h *InspectionHandler) executeInspection(report *model.InspectionReport, ru
 		return
 	}
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	h.updateReport(report.ID, map[string]interface{}{"phase": "collecting", "progress": 15})
 	results := []model.InspectionResult{}
 
 	switch rule.Resource {
@@ -321,6 +402,9 @@ func (h *InspectionHandler) executeInspection(report *model.InspectionReport, ru
 	case "service":
 		results = h.checkServices(ctx, client, rule)
 	}
+	h.updateReport(report.ID, map[string]interface{}{"phase": "evaluating", "progress": 70})
+	enrichInspectionResults(results, rule)
+	h.applyBaseline(results, report.ClusterID, report.RuleID)
 
 	// 保存结果；空结果不能被当作一次通过的检查。
 	for i := range results {
@@ -328,6 +412,9 @@ func (h *InspectionHandler) executeInspection(report *model.InspectionReport, ru
 	}
 	report.Status, report.Passed, report.Failed, report.Warnings, report.Error = summarizeInspectionResults(results)
 	report.TotalChecks = len(results)
+	report.RiskScore = inspectionRiskScore(results)
+	report.Phase = "completed"
+	report.Progress = 100
 	if len(results) > 0 {
 		if err := h.db.Create(&results).Error; err != nil {
 			report.Status = "failed"
@@ -337,6 +424,9 @@ func (h *InspectionHandler) executeInspection(report *model.InspectionReport, ru
 	now := time.Now()
 	report.CompletedAt = &now
 	h.db.Save(report)
+	if report.Status != "failed" {
+		h.startAIReport(report.ID)
+	}
 }
 
 func summarizeInspectionResults(results []model.InspectionResult) (status string, passed, failed, warnings int, reason string) {
@@ -389,13 +479,23 @@ func (h *InspectionHandler) checkNodes(ctx context.Context, client *k8s.ClusterC
 			}
 		}
 
-		if ready {
+		pressure := make([]string, 0)
+		for _, cond := range node.Status.Conditions {
+			if (cond.Type == "MemoryPressure" || cond.Type == "DiskPressure" || cond.Type == "PIDPressure") && cond.Status == "True" {
+				pressure = append(pressure, string(cond.Type))
+			}
+		}
+		if ready && len(pressure) == 0 && !node.Spec.Unschedulable {
 			result.Status = "pass"
 			result.Message = "节点状态正常"
+		} else if ready {
+			result.Status = "warn"
+			result.Message = "节点 Ready，但存在压力或不可调度状态"
 		} else {
 			result.Status = "fail"
 			result.Message = "节点状态异常: NotReady"
 		}
+		result.Evidence = formatFindingEvidence("node", node.Name, "", result.Message, map[string]any{"pressure": pressure, "unschedulable": node.Spec.Unschedulable, "capacity": node.Status.Capacity})
 
 		results = append(results, result)
 	}
@@ -407,7 +507,7 @@ func (h *InspectionHandler) checkNodes(ctx context.Context, client *k8s.ClusterC
 func (h *InspectionHandler) checkPods(ctx context.Context, client *k8s.ClusterClient, rule *model.InspectionRule) []model.InspectionResult {
 	var results []model.InspectionResult
 
-	pods, err := client.Clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
+	pods, err := client.Clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{LabelSelector: rule.Labels})
 	if err != nil {
 		results = append(results, model.InspectionResult{
 			ResourceType: "pod",
@@ -419,6 +519,9 @@ func (h *InspectionHandler) checkPods(ctx context.Context, client *k8s.ClusterCl
 	}
 
 	for _, pod := range pods.Items {
+		if !namespaceAllowed(rule, pod.Namespace) {
+			continue
+		}
 		result := model.InspectionResult{
 			ResourceType: "pod",
 			ResourceName: pod.Name,
@@ -460,6 +563,27 @@ func (h *InspectionHandler) checkPods(ctx context.Context, client *k8s.ClusterCl
 		}
 
 		// 检查重启次数
+		securityRisks := make([]string, 0)
+		for _, container := range pod.Spec.Containers {
+			if container.SecurityContext != nil {
+				if container.SecurityContext.Privileged != nil && *container.SecurityContext.Privileged {
+					securityRisks = append(securityRisks, container.Name+":privileged")
+				}
+				if container.SecurityContext.RunAsNonRoot != nil && !*container.SecurityContext.RunAsNonRoot {
+					securityRisks = append(securityRisks, container.Name+":runAsRoot")
+				}
+			}
+			if rule.CheckID == "pod.resources" && (container.Resources.Requests == nil || container.Resources.Limits == nil) {
+				if result.Status == "pass" {
+					result.Status = "warn"
+				}
+				result.Message += ", 容器缺少完整资源 requests/limits"
+			}
+		}
+		if rule.CheckID == "pod.security" && len(securityRisks) > 0 {
+			result.Status = "fail"
+			result.Message += ", 存在高风险安全配置: " + strings.Join(securityRisks, ",")
+		}
 		for _, cs := range pod.Status.ContainerStatuses {
 			if cs.RestartCount > 5 {
 				if result.Status == "pass" {
@@ -468,6 +592,7 @@ func (h *InspectionHandler) checkPods(ctx context.Context, client *k8s.ClusterCl
 				result.Message += fmt.Sprintf(", 容器 %s 重启 %d 次", cs.Name, cs.RestartCount)
 			}
 		}
+		result.Evidence = formatFindingEvidence("pod", pod.Name, pod.Namespace, result.Message, map[string]any{"phase": pod.Status.Phase, "container_statuses": pod.Status.ContainerStatuses, "security_risks": securityRisks})
 
 		results = append(results, result)
 	}
@@ -479,7 +604,7 @@ func (h *InspectionHandler) checkPods(ctx context.Context, client *k8s.ClusterCl
 func (h *InspectionHandler) checkDeployments(ctx context.Context, client *k8s.ClusterClient, rule *model.InspectionRule) []model.InspectionResult {
 	var results []model.InspectionResult
 
-	deploys, err := client.Clientset.AppsV1().Deployments("").List(ctx, metav1.ListOptions{})
+	deploys, err := client.Clientset.AppsV1().Deployments("").List(ctx, metav1.ListOptions{LabelSelector: rule.Labels})
 	if err != nil {
 		results = append(results, model.InspectionResult{
 			ResourceType: "deployment",
@@ -491,6 +616,9 @@ func (h *InspectionHandler) checkDeployments(ctx context.Context, client *k8s.Cl
 	}
 
 	for _, deploy := range deploys.Items {
+		if !namespaceAllowed(rule, deploy.Namespace) {
+			continue
+		}
 		result := model.InspectionResult{
 			ResourceType: "deployment",
 			ResourceName: deploy.Name,
@@ -502,7 +630,21 @@ func (h *InspectionHandler) checkDeployments(ctx context.Context, client *k8s.Cl
 			desired = *deploy.Spec.Replicas
 		}
 
-		if desired == 0 {
+		if rule.CheckID == "deployment.probes" {
+			hasProbe := true
+			for _, container := range deploy.Spec.Template.Spec.Containers {
+				if container.ReadinessProbe == nil || container.LivenessProbe == nil {
+					hasProbe = false
+				}
+			}
+			if hasProbe {
+				result.Status = "pass"
+				result.Message = "Deployment 容器已配置 readiness/liveness 探针"
+			} else {
+				result.Status = "warn"
+				result.Message = "Deployment 存在容器缺少 readiness/liveness 探针"
+			}
+		} else if desired == 0 {
 			result.Status = "warn"
 			result.Message = "Deployment 已缩容至 0，未验证工作负载可用性"
 		} else if deploy.Status.ObservedGeneration >= deploy.Generation && deploy.Status.ReadyReplicas == desired && deploy.Status.AvailableReplicas == desired && deploy.Status.UpdatedReplicas == desired {
@@ -512,6 +654,7 @@ func (h *InspectionHandler) checkDeployments(ctx context.Context, client *k8s.Cl
 			result.Status = "fail"
 			result.Message = fmt.Sprintf("部署未就绪: 就绪 %d、可用 %d、已更新 %d、期望 %d", deploy.Status.ReadyReplicas, deploy.Status.AvailableReplicas, deploy.Status.UpdatedReplicas, desired)
 		}
+		result.Evidence = formatFindingEvidence("deployment", deploy.Name, deploy.Namespace, result.Message, map[string]any{"generation": deploy.Generation, "observed_generation": deploy.Status.ObservedGeneration, "desired": desired, "ready": deploy.Status.ReadyReplicas, "available": deploy.Status.AvailableReplicas, "updated": deploy.Status.UpdatedReplicas})
 
 		results = append(results, result)
 	}
@@ -523,7 +666,7 @@ func (h *InspectionHandler) checkDeployments(ctx context.Context, client *k8s.Cl
 func (h *InspectionHandler) checkServices(ctx context.Context, client *k8s.ClusterClient, rule *model.InspectionRule) []model.InspectionResult {
 	var results []model.InspectionResult
 
-	services, err := client.Clientset.CoreV1().Services("").List(ctx, metav1.ListOptions{})
+	services, err := client.Clientset.CoreV1().Services("").List(ctx, metav1.ListOptions{LabelSelector: rule.Labels})
 	if err != nil {
 		results = append(results, model.InspectionResult{
 			ResourceType: "service",
@@ -535,19 +678,40 @@ func (h *InspectionHandler) checkServices(ctx context.Context, client *k8s.Clust
 	}
 
 	for _, svc := range services.Items {
+		if !namespaceAllowed(rule, svc.Namespace) {
+			continue
+		}
 		result := model.InspectionResult{
 			ResourceType: "service",
 			ResourceName: svc.Name,
 			Namespace:    svc.Namespace,
 		}
 
-		if svc.Spec.ClusterIP != "" && svc.Spec.ClusterIP != "None" {
-			result.Status = "warn"
-			result.Message = fmt.Sprintf("ClusterIP 配置存在: %s；未验证后端可用性", svc.Spec.ClusterIP)
-		} else {
-			result.Status = "warn"
-			result.Message = "无 ClusterIP（可能为 Headless/ExternalName）；未验证后端可用性"
+		endpoints, endpointErr := client.Clientset.CoreV1().Endpoints(svc.Namespace).Get(ctx, svc.Name, metav1.GetOptions{})
+		readyAddresses := 0
+		if endpointErr == nil {
+			for _, subset := range endpoints.Subsets {
+				readyAddresses += len(subset.Addresses)
+			}
 		}
+		if endpointErr != nil && !apierrors.IsNotFound(endpointErr) {
+			result.Status = "unknown"
+			result.Message = fmt.Sprintf("无法读取 Service 后端: %v", endpointErr)
+		} else if readyAddresses == 0 && rule.CheckID == "service.backends" {
+			result.Status = "fail"
+			result.Message = "Service 没有可用后端 Endpoint"
+		} else if readyAddresses == 0 {
+			result.Status = "warn"
+			result.Message = "Service 当前没有可用后端 Endpoint"
+		} else {
+			result.Status = "pass"
+			result.Message = fmt.Sprintf("Service 后端可用: %d 个地址", readyAddresses)
+		}
+		if rule.CheckID == "service.exposure" && (svc.Spec.Type == corev1.ServiceTypeNodePort || svc.Spec.Type == corev1.ServiceTypeLoadBalancer) {
+			result.Status = "warn"
+			result.Message += ", 服务对集群外暴露"
+		}
+		result.Evidence = formatFindingEvidence("service", svc.Name, svc.Namespace, result.Message, map[string]any{"type": svc.Spec.Type, "cluster_ip": svc.Spec.ClusterIP, "ready_addresses": readyAddresses, "selector": svc.Spec.Selector})
 
 		results = append(results, result)
 	}
@@ -557,7 +721,10 @@ func (h *InspectionHandler) checkServices(ctx context.Context, client *k8s.Clust
 
 // inspectionRuleError keeps unsupported checks from being saved or reported as passing.
 func inspectionRuleError(rule *model.InspectionRule) string {
-	if strings.TrimSpace(rule.Script) != "" || rule.CheckType == "custom" {
+	if strings.TrimSpace(rule.Script) != "" {
+		return "不允许执行任意脚本；未执行检查，请使用内置检查"
+	}
+	if rule.CheckType == "custom" {
 		return "自定义脚本巡检尚未实现，未执行检查"
 	}
 	if strings.TrimSpace(rule.Condition) != "" || strings.TrimSpace(rule.Threshold) != "" {
@@ -568,6 +735,15 @@ func inspectionRuleError(rule *model.InspectionRule) string {
 	}
 	switch rule.Resource {
 	case "node", "pod", "deployment", "service":
+		if strings.TrimSpace(rule.CheckID) != "" {
+			check, ok := builtinCheck(rule.CheckID)
+			if !ok {
+				return fmt.Sprintf("检查 %q 不存在", rule.CheckID)
+			}
+			if check.Resource != rule.Resource {
+				return fmt.Sprintf("检查 %q 不适用于资源 %q", rule.CheckID, rule.Resource)
+			}
+		}
 		return ""
 	default:
 		return fmt.Sprintf("检查资源 %q 尚未实现，未执行检查", rule.Resource)

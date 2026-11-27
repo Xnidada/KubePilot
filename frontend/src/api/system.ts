@@ -334,6 +334,14 @@ export interface InspectionRule {
   condition: string
   threshold: string
   script: string
+  check_id?: string
+  category?: string
+  severity?: string
+  namespaces?: string
+  labels?: string
+  version?: number
+  remediation?: string
+  owner?: string
   schedule: string
   enabled: boolean
   created_at: string
@@ -352,6 +360,17 @@ export interface InspectionReport {
   started_at: string
   completed_at: string
   created_at: string
+  trigger?: string
+  scope?: string
+  phase?: string
+  progress?: number
+  risk_score?: number
+  ai_status?: string
+  ai_provider?: string
+  ai_model?: string
+  ai_report?: string
+  ai_error?: string
+  ai_tokens?: number
 }
 
 export interface InspectionResult {
@@ -363,12 +382,35 @@ export interface InspectionResult {
   status: string
   message: string
   details: string
+  check_id?: string
+  category?: string
+  severity?: string
+  fingerprint?: string
+  evidence?: string
+  remediation?: string
+  occurrence?: number
+  acknowledged?: boolean
   created_at: string
+}
+
+export interface InspectionCheck {
+  id: string
+  name: string
+  category: string
+  resource: string
+  severity: string
+  description: string
+  remediation: string
 }
 
 export const listInspectionRules = (clusterId?: number) => {
   const params = clusterId ? `?cluster_id=${clusterId}` : ''
   return get<{ code: number; data: InspectionRule[] }>(`/inspection/rules${params}`)
+}
+
+export const listInspectionChecks = (resource?: string) => {
+  const params = resource ? `?resource=${encodeURIComponent(resource)}` : ''
+  return get<{ code: number; data: InspectionCheck[] }>(`/inspection/checks${params}`)
 }
 
 export const createInspectionRule = (data: Partial<InspectionRule>) => {
@@ -405,6 +447,9 @@ export const getInspectionReport = (id: number) => {
 export const getInspectionResults = (reportId: number) => {
   return get<{ code: number; data: InspectionResult[] }>(`/inspection/reports/${reportId}/results`)
 }
+
+export const generateInspectionAIReport = (reportId: number) =>
+  post<{ code: number; data: { report_id: number; status: string } }>(`/inspection/reports/${reportId}/ai-report`)
 
 export const deleteInspectionReport = (id: number) =>
   del<{ code: number; data: { deleted: number } }>(`/inspection/reports/${id}`)

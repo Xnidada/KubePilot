@@ -39,11 +39,15 @@ import {
   runInspection,
   listInspectionReports,
   getInspectionResults,
+  getInspectionReport,
+  listInspectionChecks,
+  generateInspectionAIReport,
   deleteInspectionReport,
   batchDeleteInspectionReports,
   InspectionRule,
   InspectionReport,
   InspectionResult,
+  InspectionCheck,
 } from '../../api/system'
 import { useQueryTab } from '../../hooks/useQueryTab'
 import { useInterval } from '../../hooks/useInterval'
@@ -60,6 +64,7 @@ const Inspection: React.FC = () => {
   const [rules, setRules] = useState<InspectionRule[]>([])
   const [reports, setReports] = useState<InspectionReport[]>([])
   const [results, setResults] = useState<InspectionResult[]>([])
+  const [checks, setChecks] = useState<InspectionCheck[]>([])
   const [loading, setLoading] = useState(false)
   const [deletingReports, setDeletingReports] = useState(false)
   const [selectedReportKeys, setSelectedReportKeys] = useState<React.Key[]>([])
@@ -70,6 +75,7 @@ const Inspection: React.FC = () => {
   const [editingRule, setEditingRule] = useState<InspectionRule | null>(null)
   const [selectedReport, setSelectedReport] = useState<InspectionReport | null>(null)
   const [autoRefresh, setAutoRefresh] = useState(true)
+  const [aiLoading, setAiLoading] = useState(false)
   const [activeTab, setActiveTab] = useQueryTab(INSPECTION_TABS, 'rules')
   const [form] = Form.useForm()
 
@@ -101,6 +107,7 @@ const Inspection: React.FC = () => {
 
   useEffect(() => {
     fetchClusters()
+    listInspectionChecks().then((res) => setChecks(res.data || [])).catch(() => undefined)
   }, [])
 
   useEffect(() => {
@@ -197,6 +204,30 @@ const Inspection: React.FC = () => {
       setShowResultsModal(true)
     } catch (error) {
       message.error('获取结果失败')
+    }
+  }
+
+  const handleGenerateAI = async (report: InspectionReport) => {
+    setAiLoading(true)
+    try {
+      await generateInspectionAIReport(report.id)
+      message.success('AI 巡检报告已开始生成')
+      const timer = window.setInterval(async () => {
+        try {
+          const latest = await getInspectionReport(report.id)
+          setSelectedReport(latest.data)
+          if (latest.data.ai_status === 'completed' || latest.data.ai_status === 'failed' || latest.data.ai_status === 'unavailable') {
+            window.clearInterval(timer)
+            setAiLoading(false)
+          }
+        } catch {
+          window.clearInterval(timer)
+          setAiLoading(false)
+        }
+      }, 2000)
+    } catch (error: any) {
+      setAiLoading(false)
+      message.error(error?.message || 'AI 报告生成失败')
     }
   }
 
@@ -316,6 +347,8 @@ const Inspection: React.FC = () => {
       render: (_: unknown, report: InspectionReport) => getReportStatusTag(report),
     },
     { title: '总检查', dataIndex: 'total_checks', key: 'total_checks' },
+    { title: '风险分', dataIndex: 'risk_score', key: 'risk_score', render: (v?: number) => v == null ? '-' : v.toFixed(1) },
+    { title: 'AI报告', dataIndex: 'ai_status', key: 'ai_status', render: (s?: string) => s === 'completed' ? <Tag color="success">已生成</Tag> : s === 'running' || s === 'pending' ? <Tag color="processing">生成中</Tag> : s === 'unavailable' ? <Tag>未配置</Tag> : s === 'failed' ? <Tag color="error">失败</Tag> : <Tag>待生成</Tag> },
     {
       title: '通过',
       dataIndex: 'passed',
@@ -351,6 +384,9 @@ const Inspection: React.FC = () => {
             onClick={() => handleViewResults(record)}
           >
             查看详情
+          </Button>
+          <Button type="link" loading={aiLoading} onClick={() => handleGenerateAI(record)} disabled={record.status === 'running'}>
+            {record.ai_status === 'completed' ? '重新生成 AI 报告' : '生成 AI 报告'}
           </Button>
           {canDeleteReports && (
             <Tooltip title={record.status === 'running' ? '运行中的报告不能删除' : '删除报告及巡检结果'}>
@@ -518,6 +554,18 @@ const Inspection: React.FC = () => {
               ]}
             />
           </Form.Item>
+          <Form.Item name="check_id" label="检查控制项">
+            <Select allowClear options={checks.filter((check) => !form.getFieldValue('resource') || check.resource === form.getFieldValue('resource')).map((check) => ({ label: `${check.name} (${check.id})`, value: check.id }))} />
+          </Form.Item>
+          <Form.Item name="severity" label="严重级别">
+            <Select options={[{ label: '严重', value: 'critical' }, { label: '高', value: 'high' }, { label: '中', value: 'medium' }, { label: '低', value: 'low' }, { label: '信息', value: 'info' }]} />
+          </Form.Item>
+          <Form.Item name="namespaces" label="命名空间范围">
+            <Input placeholder="多个命名空间用逗号分隔，留空表示全部" />
+          </Form.Item>
+          <Form.Item name="labels" label="标签选择器">
+            <Input placeholder="例如 app=my-service" />
+          </Form.Item>
           <Form.Item name="check_type" label="检查类型">
             <Select
               options={[
@@ -558,6 +606,12 @@ const Inspection: React.FC = () => {
               <Text type="warning">警告: {selectedReport.warnings}</Text>
             </Space>
             {selectedReport.error && <div><Text type="danger">失败原因：{selectedReport.error}</Text></div>}
+            {selectedReport.ai_status === 'completed' && selectedReport.ai_report && (
+              <Card size="small" title={`AI 巡检报告（${selectedReport.ai_model || '当前模型'}）`} style={{ marginTop: 12 }}>
+                <pre style={{ whiteSpace: 'pre-wrap', maxHeight: 360, overflow: 'auto', margin: 0 }}>{selectedReport.ai_report}</pre>
+              </Card>
+            )}
+            {selectedReport.ai_error && <div><Text type="danger">AI 报告：{selectedReport.ai_error}</Text></div>}
           </div>
         )}
         <Table

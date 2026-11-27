@@ -40,7 +40,7 @@ func (m *Module) Migrations() []any {
 
 func (m *Module) Permissions() []module.PermissionDef {
 	return []module.PermissionDef{
-		{Resource: "inspection", Actions: []string{"view", "create", "edit", "delete", "execute"}},
+		{Resource: "inspection", Actions: []string{"view", "create", "edit", "delete", "execute", "ai_report"}},
 	}
 }
 
@@ -63,12 +63,16 @@ func (m *Module) RegisterPolicies(reg *authz.Registry) {
 	reg.MustRegister("DELETE", "/api/v1/inspection/reports/:id", authz.Policy{Resource: "inspection", Action: "delete", Scope: authz.ScopeHandler})
 	reg.MustRegister("POST", "/api/v1/inspection/reports/batch-delete", authz.Policy{Resource: "inspection", Action: "delete", Scope: authz.ScopeHandler})
 	reg.MustRegister("GET", "/api/v1/inspection/reports/:id/results", authz.Policy{Resource: "inspection", Action: "view", Scope: authz.ScopeHandler})
+	reg.MustRegister("GET", "/api/v1/inspection/checks", authz.Policy{Resource: "inspection", Action: "view", Scope: authz.ScopePlatform})
+	reg.MustRegister("POST", "/api/v1/inspection/reports/:id/ai-report", authz.Policy{Resource: "inspection", Action: "ai_report", Scope: authz.ScopeHandler})
 }
 
 func (m *Module) ensureHandler(host *module.Host) *inspectionHandler.InspectionHandler {
 	if m.handler == nil {
 		m.handler = inspectionHandler.NewInspectionHandler(host.DB)
 	}
+	m.handler.SetEncryptKey(host.EncryptKey)
+	m.handler.SetLogger(host.Logger)
 	return m.handler
 }
 
@@ -138,5 +142,7 @@ func (m *Module) RegisterRoutes(ctx *module.Context, protected *gin.RouterGroup)
 		g.DELETE("/reports/:id", h.DeleteReport)
 		g.POST("/reports/batch-delete", h.BatchDeleteReports)
 		g.GET("/reports/:id/results", h.GetReportResults)
+		g.GET("/checks", h.ListChecks)
+		g.POST("/reports/:id/ai-report", h.GenerateAIReport)
 	}
 }
