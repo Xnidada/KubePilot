@@ -233,6 +233,7 @@ func Setup(cfg *config.Config, cacheInstance cache.Cache, modReg *module.Registr
 				alertGroup.POST("/channels", alertHandler.CreateNotificationChannel)
 				alertGroup.PUT("/channels/:id", alertHandler.UpdateNotificationChannel)
 				alertGroup.DELETE("/channels/:id", alertHandler.DeleteNotificationChannel)
+				alertGroup.POST("/alertmanager", alertHandler.ReceiveAlertmanager)
 			}
 
 			// Cluster management

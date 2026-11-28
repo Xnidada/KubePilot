@@ -2,6 +2,7 @@ package alert
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -60,19 +61,33 @@ func (h *Handler) ListAlertRules(c *gin.Context) {
 // CreateAlertRule 创建告警规则
 func (h *Handler) CreateAlertRule(c *gin.Context) {
 	var req struct {
-		Name      string  `json:"name" binding:"required"`
-		ClusterID uint    `json:"cluster_id" binding:"required"`
-		Namespace string  `json:"namespace"`
-		Resource  string  `json:"resource"`
-		Metric    string  `json:"metric" binding:"required"`
-		Condition string  `json:"condition" binding:"required"`
-		Threshold float64 `json:"threshold" binding:"required"`
-		Duration  string  `json:"duration"`
-		Channels  []uint  `json:"channels"`
-		Enabled   *bool   `json:"enabled"`
+		Name              string   `json:"name" binding:"required"`
+		ClusterID         uint     `json:"cluster_id" binding:"required"`
+		Namespace         string   `json:"namespace"`
+		Resource          string   `json:"resource"`
+		Metric            string   `json:"metric" binding:"required"`
+		MetricSource      string   `json:"metric_source"`
+		Query             string   `json:"query"`
+		Selector          string   `json:"selector"`
+		GroupBy           string   `json:"group_by"`
+		Condition         string   `json:"condition" binding:"required"`
+		Threshold         float64  `json:"threshold" binding:"required"`
+		RecoveryCondition string   `json:"recovery_condition"`
+		RecoveryThreshold *float64 `json:"recovery_threshold"`
+		Duration          string   `json:"duration"`
+		Channels          []uint   `json:"channels"`
+		Severity          string   `json:"severity"`
+		NoDataState       string   `json:"no_data_state"`
+		Labels            string   `json:"labels"`
+		Annotations       string   `json:"annotations"`
+		Enabled           *bool    `json:"enabled"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request: "+err.Error())
+		return
+	}
+	if err := validateAlertRuleFields(req.MetricSource, req.Query, req.Condition, req.Duration, req.Severity, req.NoDataState); err != nil {
+		response.BadRequest(c, err.Error())
 		return
 	}
 
@@ -92,21 +107,35 @@ func (h *Handler) CreateAlertRule(c *gin.Context) {
 	}
 
 	rule := &model.AlertRule{
-		Name:      req.Name,
-		ClusterID: req.ClusterID,
-		Namespace: req.Namespace,
-		Resource:  req.Resource,
-		Metric:    req.Metric,
-		Condition: req.Condition,
-		Threshold: req.Threshold,
-		Duration:  req.Duration,
-		Channels:  channelsJSON,
-		Enabled:   enabled,
+		Name:         req.Name,
+		ClusterID:    req.ClusterID,
+		Namespace:    req.Namespace,
+		Resource:     req.Resource,
+		Metric:       req.Metric,
+		MetricSource: defaultMetricSource(req.MetricSource), Query: req.Query, Selector: req.Selector, GroupBy: req.GroupBy,
+		Condition:         req.Condition,
+		Threshold:         req.Threshold,
+		RecoveryCondition: req.RecoveryCondition, RecoveryThreshold: req.RecoveryThreshold,
+		Duration: req.Duration,
+		Channels: channelsJSON,
+		Severity: normalizedSeverity(req.Severity), NoDataState: defaultNoDataState(req.NoDataState), Labels: req.Labels, Annotations: req.Annotations,
+		Version: 1,
+		Enabled: enabled,
 	}
 
 	if err := h.db.Create(rule).Error; err != nil {
 		response.InternalError(c, err.Error())
 		return
+	}
+	// GORM applies the model's default:true tag to a zero bool during Create.
+	// Persist an explicitly supplied false value so callers can safely create
+	// disabled rules for staged rollout and validation.
+	if req.Enabled != nil && !enabled {
+		if err := h.db.Model(rule).Update("enabled", false).Error; err != nil {
+			response.InternalError(c, err.Error())
+			return
+		}
+		rule.Enabled = false
 	}
 
 	response.Created(c, rule)
@@ -127,18 +156,52 @@ func (h *Handler) UpdateAlertRule(c *gin.Context) {
 	}
 
 	var req struct {
-		Name      string   `json:"name"`
-		Namespace *string  `json:"namespace"`
-		Resource  *string  `json:"resource"`
-		Metric    string   `json:"metric"`
-		Condition string   `json:"condition"`
-		Threshold *float64 `json:"threshold"`
-		Duration  string   `json:"duration"`
-		Channels  []uint   `json:"channels"`
-		Enabled   *bool    `json:"enabled"`
+		Name              string   `json:"name"`
+		Namespace         *string  `json:"namespace"`
+		Resource          *string  `json:"resource"`
+		Metric            string   `json:"metric"`
+		MetricSource      *string  `json:"metric_source"`
+		Query             *string  `json:"query"`
+		Selector          *string  `json:"selector"`
+		GroupBy           *string  `json:"group_by"`
+		Condition         string   `json:"condition"`
+		Threshold         *float64 `json:"threshold"`
+		RecoveryCondition *string  `json:"recovery_condition"`
+		RecoveryThreshold *float64 `json:"recovery_threshold"`
+		Duration          string   `json:"duration"`
+		Channels          []uint   `json:"channels"`
+		Severity          *string  `json:"severity"`
+		NoDataState       *string  `json:"no_data_state"`
+		Labels            *string  `json:"labels"`
+		Annotations       *string  `json:"annotations"`
+		Enabled           *bool    `json:"enabled"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request: "+err.Error())
+		return
+	}
+	metricSource, queryValue := rule.MetricSource, rule.Query
+	if req.MetricSource != nil {
+		metricSource = *req.MetricSource
+	}
+	if req.Query != nil {
+		queryValue = *req.Query
+	}
+	condition, duration, severity, noData := rule.Condition, rule.Duration, rule.Severity, rule.NoDataState
+	if req.Condition != "" {
+		condition = req.Condition
+	}
+	if req.Duration != "" {
+		duration = req.Duration
+	}
+	if req.Severity != nil {
+		severity = *req.Severity
+	}
+	if req.NoDataState != nil {
+		noData = *req.NoDataState
+	}
+	if err := validateAlertRuleFields(metricSource, queryValue, condition, duration, severity, noData); err != nil {
+		response.BadRequest(c, err.Error())
 		return
 	}
 
@@ -155,11 +218,29 @@ func (h *Handler) UpdateAlertRule(c *gin.Context) {
 	if req.Metric != "" {
 		updates["metric"] = req.Metric
 	}
+	if req.MetricSource != nil {
+		updates["metric_source"] = defaultMetricSource(*req.MetricSource)
+	}
+	if req.Query != nil {
+		updates["query"] = *req.Query
+	}
+	if req.Selector != nil {
+		updates["selector"] = *req.Selector
+	}
+	if req.GroupBy != nil {
+		updates["group_by"] = *req.GroupBy
+	}
 	if req.Condition != "" {
 		updates["condition"] = req.Condition
 	}
 	if req.Threshold != nil {
 		updates["threshold"] = *req.Threshold
+	}
+	if req.RecoveryCondition != nil {
+		updates["recovery_condition"] = *req.RecoveryCondition
+	}
+	if req.RecoveryThreshold != nil {
+		updates["recovery_threshold"] = *req.RecoveryThreshold
 	}
 	if req.Duration != "" {
 		updates["duration"] = req.Duration
@@ -175,6 +256,19 @@ func (h *Handler) UpdateAlertRule(c *gin.Context) {
 	if req.Enabled != nil {
 		updates["enabled"] = *req.Enabled
 	}
+	if req.Severity != nil {
+		updates["severity"] = normalizedSeverity(*req.Severity)
+	}
+	if req.NoDataState != nil {
+		updates["no_data_state"] = defaultNoDataState(*req.NoDataState)
+	}
+	if req.Labels != nil {
+		updates["labels"] = *req.Labels
+	}
+	if req.Annotations != nil {
+		updates["annotations"] = *req.Annotations
+	}
+	updates["version"] = rule.Version + 1
 
 	if err := h.db.Model(&rule).Updates(updates).Error; err != nil {
 		response.InternalError(c, err.Error())
@@ -198,6 +292,64 @@ func (h *Handler) DeleteAlertRule(c *gin.Context) {
 	}
 
 	response.SuccessWithMessage(c, "rule deleted", nil)
+}
+
+func defaultMetricSource(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "" {
+		return "builtin"
+	}
+	return value
+}
+
+func normalizedSeverity(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	switch value {
+	case "critical", "high", "warning", "medium", "low", "info":
+		return value
+	default:
+		return "warning"
+	}
+}
+
+func defaultNoDataState(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "" {
+		return "keep"
+	}
+	return value
+}
+
+func validateAlertRuleFields(source, query, condition, duration, severity, noData string) error {
+	source = defaultMetricSource(source)
+	if source != "builtin" && source != "prometheus" && source != "alertmanager" {
+		return fmt.Errorf("unsupported metric source %q", source)
+	}
+	if source == "prometheus" && strings.TrimSpace(query) == "" {
+		return fmt.Errorf("Prometheus rule requires query")
+	}
+	switch strings.TrimSpace(condition) {
+	case ">", "<", ">=", "<=", "==", "=", "!=":
+	default:
+		return fmt.Errorf("unsupported alert condition %q", condition)
+	}
+	if strings.TrimSpace(duration) != "" {
+		parsed, err := time.ParseDuration(duration)
+		if err != nil || parsed < 0 {
+			return fmt.Errorf("invalid duration %q", duration)
+		}
+	}
+	if severity != "" {
+		switch strings.ToLower(strings.TrimSpace(severity)) {
+		case "critical", "high", "warning", "medium", "low", "info":
+		default:
+			return fmt.Errorf("unsupported alert severity %q", severity)
+		}
+	}
+	if noData != "" && noData != "keep" && noData != "alert" && noData != "ok" {
+		return fmt.Errorf("unsupported no_data_state %q", noData)
+	}
+	return nil
 }
 
 // ListAlertHistory 获取告警历史
@@ -429,7 +581,13 @@ func (h *Handler) ReceiveAlertmanager(c *gin.Context) {
 			Resource:    resource,
 			Message:     message,
 			Status:      status,
+			Severity:    normalizedSeverity(a.Labels["severity"]),
+			Fingerprint: externalAlertFingerprint(a.Labels),
+			State:       map[string]string{"resolved": "closed"}[status],
 			TriggeredAt: triggeredAt,
+		}
+		if history.State == "" {
+			history.State = "open"
 		}
 		if status == "resolved" && !a.EndsAt.IsZero() {
 			t := a.EndsAt
@@ -440,6 +598,7 @@ func (h *Handler) ReceiveAlertmanager(c *gin.Context) {
 			response.InternalError(c, err.Error())
 			return
 		}
+		_ = linkExternalIncident(h.db, history)
 		created++
 
 		title := "[KubePilot] " + alertName

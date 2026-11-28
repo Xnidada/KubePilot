@@ -51,6 +51,7 @@ modules:
   backup: { enabled: true }
   webhook: { enabled: true }
   appstore: { enabled: true }
+  alert: { enabled: true }
 
 log:
   level: "info"  # debug, info, warn, error
@@ -61,6 +62,12 @@ k8s:
   default_namespace: "default"
   qps: 50.0
   burst: 100
+
+# Optional Prometheus-compatible backend used for historical metrics and
+# PromQL alert rules. metrics-server remains the fallback for live K8s usage.
+metrics:
+  prometheus_url: ""
+  timeout: 20s
 
 # LLM Configuration (for AI features)
 llm:

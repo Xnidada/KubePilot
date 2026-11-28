@@ -31,3 +31,34 @@ func TestParseDuration(t *testing.T) {
 		}
 	}
 }
+
+func TestBuiltinMetricName(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"cpu", "cpu"},
+		{"node.cpu.usage", "cpu"},
+		{"pod.memory.usage", "memory"},
+		{"pod.restarts", "pod.restarts"},
+	} {
+		if got := builtinMetricName(tc.in); got != tc.want {
+			t.Fatalf("builtinMetricName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestNormalizedNoDataState(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"alert", "alert"},
+		{"OK", "ok"},
+		{"keep", "keep"},
+		{"", "keep"},
+		{"invalid", "keep"},
+	} {
+		if got := normalizedNoDataState(tc.in); got != tc.want {
+			t.Fatalf("normalizedNoDataState(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

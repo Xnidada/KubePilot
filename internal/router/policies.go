@@ -78,6 +78,7 @@ func registerAPIPolicies(registry *authz.Registry) {
 	registry.MustRegister("POST", "/api/v1/alerts/channels", authz.Policy{Resource: "alerts", Action: "create", Scope: authz.ScopePlatform})
 	registry.MustRegister("PUT", "/api/v1/alerts/channels/:id", authz.Policy{Resource: "alerts", Action: "edit", Scope: authz.ScopePlatform})
 	registry.MustRegister("DELETE", "/api/v1/alerts/channels/:id", authz.Policy{Resource: "alerts", Action: "delete", Scope: authz.ScopePlatform})
+	registry.MustRegister("POST", "/api/v1/alerts/alertmanager", authz.Policy{Resource: "alerts", Action: "create", Scope: authz.ScopePlatform})
 	registry.MustRegister("GET", "/api/v1/clusters", authz.Policy{Resource: "clusters", Action: "view", Scope: authz.ScopePlatform})
 	registry.MustRegister("POST", "/api/v1/clusters", authz.Policy{Resource: "clusters", Action: "create", Scope: authz.ScopePlatform})
 	registry.MustRegister("GET", "/api/v1/clusters/:id", authz.Policy{Resource: "clusters", Action: "view", Scope: authz.ScopeCluster})

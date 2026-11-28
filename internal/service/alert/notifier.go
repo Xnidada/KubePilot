@@ -56,6 +56,11 @@ func (n *Notifier) Notify(ctx context.Context, channelIDs []uint, title, message
 	var lastErr error
 	notified := false
 	for _, ch := range channels {
+		delivery := &model.NotificationDelivery{HistoryID: 0, ChannelID: ch.ID, Status: "pending", Attempts: 1}
+		if history != nil {
+			delivery.HistoryID = history.ID
+			_ = n.db.Create(delivery).Error
+		}
 		if err := n.send(ctx, &ch, title, message, status); err != nil {
 			logger.Error("failed to send notification",
 				zap.Uint("channel_id", ch.ID),
@@ -63,9 +68,16 @@ func (n *Notifier) Notify(ctx context.Context, channelIDs []uint, title, message
 				zap.Error(err),
 			)
 			lastErr = err
+			if delivery.ID > 0 {
+				_ = n.db.Model(delivery).Updates(map[string]interface{}{"status": "failed", "error": err.Error()}).Error
+			}
 			continue
 		}
 		notified = true
+		if delivery.ID > 0 {
+			now := time.Now()
+			_ = n.db.Model(delivery).Updates(map[string]interface{}{"status": "sent", "sent_at": now, "error": ""}).Error
+		}
 	}
 
 	if history != nil && history.ID > 0 && notified {

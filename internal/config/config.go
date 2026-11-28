@@ -21,7 +21,13 @@ type Config struct {
 	K8S      K8SConfig               `mapstructure:"k8s"`
 	LLM      LLMConfig               `mapstructure:"llm"`
 	Cache    CacheConfig             `mapstructure:"cache"`
+	Metrics  MetricsConfig           `mapstructure:"metrics"`
 	Modules  map[string]ModuleConfig `mapstructure:"modules"`
+}
+
+type MetricsConfig struct {
+	PrometheusURL string        `mapstructure:"prometheus_url"`
+	Timeout       time.Duration `mapstructure:"timeout"`
 }
 
 // ModuleConfig controls in-process feature modules.
