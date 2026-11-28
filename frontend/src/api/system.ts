@@ -330,6 +330,7 @@ export interface InspectionRule {
   name: string
   description: string
   resource: string
+  resources?: string
   check_type: string
   condition: string
   threshold: string

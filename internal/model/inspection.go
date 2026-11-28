@@ -12,6 +12,7 @@ type InspectionRule struct {
 	Name        string    `json:"name" gorm:"size:128;not null"`
 	Description string    `json:"description" gorm:"size:512"`
 	Resource    string    `json:"resource" gorm:"size:64;not null"` // node, pod, deployment, service, custom
+	Resources   string    `json:"resources" gorm:"type:text"`       // JSON array of resources; Resource remains the legacy primary resource
 	CheckType   string    `json:"check_type" gorm:"size:64"`        // status, resource, custom
 	Condition   string    `json:"condition" gorm:"size:32"`         // ==, !=, >, <, >=, <=
 	Threshold   string    `json:"threshold" gorm:"size:128"`        // 阈值

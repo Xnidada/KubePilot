@@ -2,6 +2,7 @@ package inspection
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -59,6 +60,33 @@ func TestBuiltinChecksCoverExpandedResourcesAndTypes(t *testing.T) {
 	}
 }
 
+func TestInspectionRuleResourcesNormalizeAndDefault(t *testing.T) {
+	rule := model.InspectionRule{Resource: "node", Resources: `["node","pod"]`}
+	if err := normalizeRuleResources(&rule); err != nil {
+		t.Fatal(err)
+	}
+	resources := inspectionRuleResources(&rule)
+	if len(resources) != 2 || resources[0] != "node" || resources[1] != "pod" {
+		t.Fatalf("unexpected resources: %#v", resources)
+	}
+	if rule.CheckID != "" {
+		t.Fatalf("multi-resource rule should not select one control: %s", rule.CheckID)
+	}
+	var encoded []string
+	if err := json.Unmarshal([]byte(rule.Resources), &encoded); err != nil || len(encoded) != 2 {
+		t.Fatalf("resources were not canonicalized: %q", rule.Resources)
+	}
+
+	single := model.InspectionRule{Resource: "namespace"}
+	if err := normalizeRuleResources(&single); err != nil {
+		t.Fatal(err)
+	}
+	applyCheckDefaults(&single)
+	if single.CheckID != "namespace.health" || single.CheckType != "health" {
+		t.Fatalf("single-resource defaults missing: %#v", single)
+	}
+}
+
 func TestInspectionResultsDoNotFalselyPass(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -78,6 +106,21 @@ func TestInspectionResultsDoNotFalselyPass(t *testing.T) {
 				t.Fatalf("got status=%s failed=%d warning=%d", status, failed, warning)
 			}
 		})
+	}
+}
+
+func TestInspectionReportAIEligibilityIncludesFailedFindings(t *testing.T) {
+	if !inspectionReportReadyForAI(&model.InspectionReport{Phase: "completed", TotalChecks: 1, Status: "failed"}) {
+		t.Fatal("completed reports with findings must be eligible for AI analysis")
+	}
+	for _, report := range []*model.InspectionReport{
+		nil,
+		{Phase: "running", TotalChecks: 1},
+		{Phase: "completed", TotalChecks: 0},
+	} {
+		if inspectionReportReadyForAI(report) {
+			t.Fatalf("report should not be eligible for AI analysis: %#v", report)
+		}
 	}
 }
 

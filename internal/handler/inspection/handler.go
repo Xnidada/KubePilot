@@ -91,6 +91,10 @@ func (h *InspectionHandler) CreateRule(c *gin.Context) {
 		return
 	}
 
+	if err := normalizeRuleResources(&rule); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	if err := ValidateCron(rule.Schedule); err != nil {
 		response.BadRequest(c, "invalid cron schedule: "+err.Error())
 		return
@@ -149,6 +153,7 @@ func (h *InspectionHandler) UpdateRule(c *gin.Context) {
 		Name        string  `json:"name"`
 		Description string  `json:"description"`
 		Resource    *string `json:"resource"`
+		Resources   *string `json:"resources"`
 		CheckType   *string `json:"check_type"`
 		Condition   *string `json:"condition"`
 		Threshold   *string `json:"threshold"`
@@ -180,6 +185,10 @@ func (h *InspectionHandler) UpdateRule(c *gin.Context) {
 	if req.Resource != nil {
 		candidate.Resource = *req.Resource
 		updates["resource"] = *req.Resource
+	}
+	if req.Resources != nil {
+		candidate.Resources = *req.Resources
+		updates["resources"] = *req.Resources
 	}
 	if req.CheckType != nil {
 		candidate.CheckType = *req.CheckType
@@ -235,6 +244,10 @@ func (h *InspectionHandler) UpdateRule(c *gin.Context) {
 		}
 		updates["schedule"] = *req.Schedule
 	}
+	if err := normalizeRuleResources(&candidate); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	applyCheckDefaults(&candidate)
 	if reason := inspectionRuleError(&candidate); reason != "" {
 		response.BadRequest(c, reason)
@@ -242,6 +255,8 @@ func (h *InspectionHandler) UpdateRule(c *gin.Context) {
 	}
 	updates["check_id"] = candidate.CheckID
 	updates["check_type"] = candidate.CheckType
+	updates["resource"] = candidate.Resource
+	updates["resources"] = candidate.Resources
 	updates["version"] = rule.Version + 1
 	updates["category"] = candidate.Category
 	updates["severity"] = candidate.Severity
@@ -432,39 +447,26 @@ func (h *InspectionHandler) executeInspection(report *model.InspectionReport, ru
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	h.updateReport(report.ID, map[string]interface{}{"phase": "collecting", "progress": 15})
-	results := []model.InspectionResult{}
-
-	switch rule.Resource {
-	case "node":
-		results = h.checkNodes(ctx, client, rule)
-	case "pod":
-		results = h.checkPods(ctx, client, rule)
-	case "deployment":
-		results = h.checkDeployments(ctx, client, rule)
-	case "service":
-		results = h.checkServices(ctx, client, rule)
-	case "namespace":
-		results = h.checkNamespaces(ctx, client, rule)
-	case "statefulset":
-		results = h.checkStatefulSets(ctx, client, rule)
-	case "daemonset":
-		results = h.checkDaemonSets(ctx, client, rule)
-	case "ingress":
-		results = h.checkIngresses(ctx, client, rule)
-	case "pvc":
-		results = h.checkPVCs(ctx, client, rule)
-	case "job":
-		results = h.checkJobs(ctx, client, rule)
-	case "cronjob":
-		results = h.checkCronJobs(ctx, client, rule)
-	case "configmap":
-		results = h.checkConfigMaps(ctx, client, rule)
-	case "secret":
-		results = h.checkSecrets(ctx, client, rule)
+	resources := inspectionRuleResources(rule)
+	results := make([]model.InspectionResult, 0)
+	for _, resource := range resources {
+		resourceRule := *rule
+		resourceRule.Resource = resource
+		// A multi-resource rule uses the versioned default control for each
+		// resource. A single-resource rule keeps its explicitly selected control.
+		resourceRule.Resources = ""
+		if len(resources) > 1 {
+			resourceRule.CheckID = ""
+			resourceRule.CheckType = ""
+		}
+		applyCheckDefaults(&resourceRule)
+		resourceResults := h.checkResource(ctx, client, &resourceRule)
+		enrichInspectionResults(resourceResults, &resourceRule)
+		results = append(results, resourceResults...)
 	}
 	h.updateReport(report.ID, map[string]interface{}{"phase": "evaluating", "progress": 70})
-	enrichInspectionResults(results, rule)
 	h.applyBaseline(results, report.ClusterID, report.RuleID)
+	report.Scope = strings.Join(resources, ",")
 
 	// 保存结果；空结果不能被当作一次通过的检查。
 	for i := range results {
@@ -484,8 +486,48 @@ func (h *InspectionHandler) executeInspection(report *model.InspectionReport, ru
 	now := time.Now()
 	report.CompletedAt = &now
 	h.db.Save(report)
-	if report.Status != "failed" {
+	// A completed inspection may legitimately contain failed findings. Those
+	// findings are exactly what the AI report must explain; only an execution
+	// failure before result collection should skip automatic report generation.
+	if inspectionReportReadyForAI(report) {
 		h.startAIReport(report.ID)
+	}
+}
+
+func inspectionReportReadyForAI(report *model.InspectionReport) bool {
+	return report != nil && report.Phase == "completed" && report.TotalChecks > 0
+}
+
+func (h *InspectionHandler) checkResource(ctx context.Context, client *k8s.ClusterClient, rule *model.InspectionRule) []model.InspectionResult {
+	switch rule.Resource {
+	case "node":
+		return h.checkNodes(ctx, client, rule)
+	case "pod":
+		return h.checkPods(ctx, client, rule)
+	case "deployment":
+		return h.checkDeployments(ctx, client, rule)
+	case "service":
+		return h.checkServices(ctx, client, rule)
+	case "namespace":
+		return h.checkNamespaces(ctx, client, rule)
+	case "statefulset":
+		return h.checkStatefulSets(ctx, client, rule)
+	case "daemonset":
+		return h.checkDaemonSets(ctx, client, rule)
+	case "ingress":
+		return h.checkIngresses(ctx, client, rule)
+	case "pvc":
+		return h.checkPVCs(ctx, client, rule)
+	case "job":
+		return h.checkJobs(ctx, client, rule)
+	case "cronjob":
+		return h.checkCronJobs(ctx, client, rule)
+	case "configmap":
+		return h.checkConfigMaps(ctx, client, rule)
+	case "secret":
+		return h.checkSecrets(ctx, client, rule)
+	default:
+		return []model.InspectionResult{checkFailure(rule.Resource, "all", "", fmt.Errorf("unsupported inspection resource %q", rule.Resource))}
 	}
 }
 

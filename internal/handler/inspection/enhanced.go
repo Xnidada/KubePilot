@@ -13,11 +13,61 @@ import (
 	"gorm.io/gorm"
 )
 
+func inspectionRuleResources(rule *model.InspectionRule) []string {
+	if rule == nil {
+		return nil
+	}
+	var resources []string
+	if strings.TrimSpace(rule.Resources) != "" {
+		_ = json.Unmarshal([]byte(rule.Resources), &resources)
+		if len(resources) == 0 {
+			resources = strings.Split(rule.Resources, ",")
+		}
+	}
+	if len(resources) == 0 && strings.TrimSpace(rule.Resource) != "" {
+		resources = []string{rule.Resource}
+	}
+	seen := make(map[string]struct{}, len(resources))
+	result := make([]string, 0, len(resources))
+	for _, resource := range resources {
+		resource = strings.ToLower(strings.TrimSpace(resource))
+		if resource == "" {
+			continue
+		}
+		if _, ok := seen[resource]; ok {
+			continue
+		}
+		seen[resource] = struct{}{}
+		result = append(result, resource)
+	}
+	return result
+}
+
+func normalizeRuleResources(rule *model.InspectionRule) error {
+	resources := inspectionRuleResources(rule)
+	if len(resources) == 0 {
+		return fmt.Errorf("至少选择一个检查资源")
+	}
+	if len(resources) > 1 && strings.TrimSpace(rule.CheckID) != "" {
+		return fmt.Errorf("多资源规则不能指定单一检查控制项，请使用按资源自动匹配")
+	}
+	if len(resources) > 1 && strings.TrimSpace(rule.CheckType) != "" && rule.CheckType != "status" {
+		return fmt.Errorf("多资源规则不能指定单一检查类型，请使用按资源自动匹配")
+	}
+	rule.Resource = resources[0]
+	encoded, err := json.Marshal(resources)
+	if err != nil {
+		return fmt.Errorf("检查资源格式无效: %w", err)
+	}
+	rule.Resources = string(encoded)
+	return nil
+}
+
 func applyCheckDefaults(rule *model.InspectionRule) {
 	if rule.Version <= 0 {
 		rule.Version = 1
 	}
-	if strings.TrimSpace(rule.CheckID) == "" {
+	if strings.TrimSpace(rule.CheckID) == "" && len(inspectionRuleResources(rule)) <= 1 {
 		switch strings.ToLower(rule.Resource) {
 		case "node":
 			rule.CheckID = "node.health"

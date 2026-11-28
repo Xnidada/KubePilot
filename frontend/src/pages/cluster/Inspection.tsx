@@ -77,6 +77,7 @@ const RESOURCE_OPTIONS = [
   { label: 'Secret', value: 'secret' },
 ]
 const CHECK_TYPE_LABELS: Record<string, string> = {
+  '': '按资源自动匹配',
   status: '状态（兼容旧规则）',
   health: '健康状态',
   capacity: '容量与资源',
@@ -86,6 +87,20 @@ const CHECK_TYPE_LABELS: Record<string, string> = {
   availability: '可用性与调度',
   configuration: '配置完整性',
   rollout: '发布与副本',
+}
+
+const parseRuleResources = (rule: Partial<InspectionRule> | undefined): string[] => {
+  if (!rule) return []
+  if (Array.isArray((rule as any).resources)) return (rule as any).resources
+  if (typeof rule.resources === 'string' && rule.resources.trim()) {
+    try {
+      const parsed = JSON.parse(rule.resources)
+      if (Array.isArray(parsed)) return parsed
+    } catch {
+      return rule.resources.split(',').map((item) => item.trim()).filter(Boolean)
+    }
+  }
+  return rule.resource ? [rule.resource] : []
 }
 
 const Inspection: React.FC = () => {
@@ -166,24 +181,35 @@ const Inspection: React.FC = () => {
   const handleCreate = () => {
     setEditingRule(null)
     form.resetFields()
-    form.setFieldsValue({ cluster_id: selectedCluster, resource: 'node', check_type: 'health' })
+    form.setFieldsValue({ cluster_id: selectedCluster, resources: ['node'], check_type: 'health' })
     setShowRuleModal(true)
   }
 
   const handleEdit = (rule: InspectionRule) => {
     setEditingRule(rule)
-    form.setFieldsValue(rule)
+    form.setFieldsValue({ ...rule, resources: parseRuleResources(rule) })
     setShowRuleModal(true)
   }
 
   const handleSave = async () => {
     try {
       const values = await form.validateFields()
+      const selectedResources = Array.isArray(values.resources) ? values.resources : []
+      if (selectedResources.length === 0) {
+        message.error('至少选择一个检查资源')
+        return
+      }
+      const payload = {
+        ...values,
+        resource: selectedResources[0],
+        resources: JSON.stringify(selectedResources),
+        ...(selectedResources.length > 1 ? { check_id: '', check_type: '' } : {}),
+      }
       if (editingRule) {
-        await updateInspectionRule(editingRule.id, values)
+        await updateInspectionRule(editingRule.id, payload)
         message.success('规则已更新')
       } else {
-        await createInspectionRule(values)
+        await createInspectionRule(payload)
         message.success('规则已创建')
       }
       setShowRuleModal(false)
@@ -326,8 +352,18 @@ const Inspection: React.FC = () => {
 
   const ruleColumns = [
     { title: '规则名称', dataIndex: 'name', key: 'name' },
-    { title: '检查资源', dataIndex: 'resource', key: 'resource' },
-    { title: '检查类型', dataIndex: 'check_type', key: 'check_type' },
+    {
+      title: '检查资源',
+      dataIndex: 'resource',
+      key: 'resource',
+      render: (_resource: string, record: InspectionRule) => parseRuleResources(record).join('、') || '未配置',
+    },
+    {
+      title: '检查类型',
+      dataIndex: 'check_type',
+      key: 'check_type',
+      render: (checkType: string, record: InspectionRule) => parseRuleResources(record).length > 1 ? '按资源自动匹配' : (CHECK_TYPE_LABELS[checkType] || checkType || '按资源自动匹配'),
+    },
     { title: '调度', dataIndex: 'schedule', key: 'schedule', render: (s: string) => s || '手动' },
     {
       title: '状态',
@@ -612,15 +648,25 @@ const Inspection: React.FC = () => {
           <Form.Item name="description" label="描述">
             <Input.TextArea placeholder="输入规则描述" />
           </Form.Item>
-          <Form.Item name="resource" label="检查资源" rules={[{ required: true }]}>
-            <Select options={RESOURCE_OPTIONS} showSearch optionFilterProp="label" />
+          <Form.Item name="resources" label="检查资源（可多选）" rules={[{ required: true, type: 'array', min: 1, message: '至少选择一个检查资源' }]}>
+            <Select
+              mode="multiple"
+              options={RESOURCE_OPTIONS}
+              showSearch
+              optionFilterProp="label"
+              placeholder="选择一个或多个资源类型"
+              onChange={(selected: string[]) => {
+                form.setFieldsValue({ check_id: undefined, check_type: selected.length === 1 ? undefined : '' })
+              }}
+            />
           </Form.Item>
-          <Form.Item noStyle shouldUpdate={(previous, current) => previous.resource !== current.resource}>
+          <Form.Item noStyle shouldUpdate={(previous, current) => previous.resources !== current.resources}>
             {({ getFieldValue }) => {
-              const resource = getFieldValue('resource')
-              const resourceChecks = checks.filter((check) => !resource || check.resource === resource)
+              const selectedResources = Array.isArray(getFieldValue('resources')) ? getFieldValue('resources') : []
+              const singleResource = selectedResources.length === 1 ? selectedResources[0] : ''
+              const resourceChecks = checks.filter((check) => !singleResource || check.resource === singleResource)
               const typeValues = Array.from(new Set(resourceChecks.map((check) => check.check_type).filter(Boolean)))
-              const typeOptions = (typeValues.length > 0 ? typeValues : Object.keys(CHECK_TYPE_LABELS))
+              const typeOptions = (selectedResources.length > 1 ? [''] : (typeValues.length > 0 ? typeValues : Object.keys(CHECK_TYPE_LABELS)))
                 .map((value) => ({ label: CHECK_TYPE_LABELS[value] || value, value }))
               return <>
                 <Form.Item name="check_id" label="检查控制项">
@@ -628,6 +674,8 @@ const Inspection: React.FC = () => {
                     allowClear
                     showSearch
                     optionFilterProp="label"
+                    disabled={selectedResources.length !== 1}
+                    placeholder={selectedResources.length > 1 ? '多资源将按各资源默认控制项执行' : '选择控制项'}
                     options={resourceChecks.map((check) => ({ label: `${check.name} (${check.id})`, value: check.id }))}
                     onChange={(checkID) => {
                       const selected = resourceChecks.find((check) => check.id === checkID)
@@ -635,8 +683,8 @@ const Inspection: React.FC = () => {
                     }}
                   />
                 </Form.Item>
-                <Form.Item name="check_type" label="检查类型" rules={[{ required: true }]}>
-                  <Select options={typeOptions} />
+                <Form.Item name="check_type" label="检查类型" rules={selectedResources.length === 1 ? [{ required: true }] : undefined} help={selectedResources.length > 1 ? '多资源规则会为每类资源自动选择对应检查类型' : undefined}>
+                  <Select disabled={selectedResources.length > 1} options={typeOptions} />
                 </Form.Item>
               </>
             }}
