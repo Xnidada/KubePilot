@@ -38,6 +38,17 @@ type aiInspectionInput struct {
 	Status    string         `json:"status"`
 	Summary   map[string]int `json:"summary"`
 	Findings  []aiFinding    `json:"findings"`
+	Incidents []aiIncident   `json:"related_incidents,omitempty"`
+}
+
+type aiIncident struct {
+	ID         uint   `json:"id"`
+	Title      string `json:"title"`
+	Severity   string `json:"severity"`
+	Status     string `json:"status"`
+	Summary    string `json:"summary"`
+	LastSeenAt string `json:"last_seen_at"`
+	RootCause  string `json:"root_cause,omitempty"`
 }
 
 type aiMarkdownRisk struct {
@@ -265,8 +276,15 @@ func (h *InspectionHandler) generateAIReport(reportID uint) {
 	for _, result := range results {
 		input.Findings = append(input.Findings, aiFinding{ID: result.ID, CheckID: result.CheckID, Severity: result.Severity, Status: result.Status, ResourceType: result.ResourceType, ResourceName: result.ResourceName, Namespace: result.Namespace, Message: result.Message, Evidence: truncate(result.Evidence, 2000), Remediation: result.Remediation, Occurrence: result.Occurrence})
 	}
+	var relatedIncidents []model.Incident
+	if err := h.db.WithContext(ctx).Where("cluster_id = ? AND status IN ?", report.ClusterID, []string{"open", "firing", "acknowledged"}).Order("last_seen_at DESC").Limit(10).Find(&relatedIncidents).Error; err == nil {
+		input.Incidents = make([]aiIncident, 0, len(relatedIncidents))
+		for _, incident := range relatedIncidents {
+			input.Incidents = append(input.Incidents, aiIncident{ID: incident.ID, Title: incident.Title, Severity: incident.Severity, Status: incident.Status, Summary: truncate(incident.Summary, 1000), LastSeenAt: incident.LastSeenAt.Format(time.RFC3339), RootCause: truncate(incident.RootCause, 1000)})
+		}
+	}
 	payload, _ := json.Marshal(input)
-	system := `你是企业级 Kubernetes 巡检报告分析器。你只能依据用户提供的结构化巡检结果、resources 和 evidence 生成报告，不能猜测集群状态。规则引擎的 pass/fail/warn 是权威结论，你只能解释、排序和提出整改计划。任何结论必须引用 finding_id。该报告可能覆盖多个资源类型，必须按资源类型归纳检查覆盖范围、问题和风险，不得把一个资源的结论泛化到整个集群。请输出纯 Markdown，不要 JSON，不要代码围栏。报告必须包含：# 标题、## 执行摘要、检查范围（逐项列出资源类型）、风险等级、主要风险（引用 finding_id）、根因分析、分阶段整改计划、未知项与数据缺口、证据说明。即使所有检查通过，也要明确说明覆盖范围和未检查的数据缺口。`
+	system := `你是企业级 Kubernetes 巡检报告分析器。你只能依据用户提供的结构化巡检结果、resources、evidence 和 related_incidents 生成报告，不能猜测集群状态。规则引擎的 pass/fail/warn 是权威结论，你只能解释、排序和提出整改计划。任何结论必须引用 finding_id 或 incident_id；告警事件只能作为关联证据，不能替代巡检结论。该报告可能覆盖多个资源类型，必须按资源类型归纳检查覆盖范围、问题和风险，不得把一个资源的结论泛化到整个集群。请输出纯 Markdown，不要 JSON，不要代码围栏。报告必须包含：# 标题、## 执行摘要、检查范围（逐项列出资源类型）、风险等级、主要风险（引用 finding_id）、根因分析（说明关联 incident_id）、分阶段整改计划、未知项与数据缺口、证据说明。即使所有检查通过，也要明确说明覆盖范围和未检查的数据缺口。`
 	request := &llm.ChatRequest{Messages: []llm.Message{{Role: "system", Content: system}, {Role: "user", Content: "请分析以下巡检数据并生成中文企业级报告：\n" + string(payload)}}}
 	type chatResult struct {
 		response *llm.ChatResponse

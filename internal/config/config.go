@@ -12,22 +12,30 @@ import (
 )
 
 type Config struct {
-	Server   ServerConfig            `mapstructure:"server"`
-	Database DatabaseConfig          `mapstructure:"database"`
-	Redis    RedisConfig             `mapstructure:"redis"`
-	JWT      JWTConfig               `mapstructure:"jwt"`
-	Security SecurityConfig          `mapstructure:"security"`
-	Log      LogConfig               `mapstructure:"log"`
-	K8S      K8SConfig               `mapstructure:"k8s"`
-	LLM      LLMConfig               `mapstructure:"llm"`
-	Cache    CacheConfig             `mapstructure:"cache"`
-	Metrics  MetricsConfig           `mapstructure:"metrics"`
-	Modules  map[string]ModuleConfig `mapstructure:"modules"`
+	Server     ServerConfig            `mapstructure:"server"`
+	Database   DatabaseConfig          `mapstructure:"database"`
+	Redis      RedisConfig             `mapstructure:"redis"`
+	JWT        JWTConfig               `mapstructure:"jwt"`
+	Security   SecurityConfig          `mapstructure:"security"`
+	Log        LogConfig               `mapstructure:"log"`
+	K8S        K8SConfig               `mapstructure:"k8s"`
+	LLM        LLMConfig               `mapstructure:"llm"`
+	Cache      CacheConfig             `mapstructure:"cache"`
+	Metrics    MetricsConfig           `mapstructure:"metrics"`
+	AlertStorm AlertStormConfig        `mapstructure:"alert_storm"`
+	Modules    map[string]ModuleConfig `mapstructure:"modules"`
 }
 
 type MetricsConfig struct {
 	PrometheusURL string        `mapstructure:"prometheus_url"`
 	Timeout       time.Duration `mapstructure:"timeout"`
+}
+
+type AlertStormConfig struct {
+	Enabled               bool          `mapstructure:"enabled"`
+	Window                time.Duration `mapstructure:"window"`
+	Threshold             int           `mapstructure:"threshold"`
+	SuppressNotifications bool          `mapstructure:"suppress_notifications"`
 }
 
 // ModuleConfig controls in-process feature modules.
@@ -217,6 +225,10 @@ func setDefaults() {
 	viper.SetDefault("server.mode", "debug")
 	viper.SetDefault("server.read_timeout", 30*time.Second)
 	viper.SetDefault("server.write_timeout", 180*time.Second)
+	viper.SetDefault("alert_storm.enabled", true)
+	viper.SetDefault("alert_storm.window", 5*time.Minute)
+	viper.SetDefault("alert_storm.threshold", 10)
+	viper.SetDefault("alert_storm.suppress_notifications", true)
 
 	// Database defaults
 	viper.SetDefault("database.driver", "postgres")

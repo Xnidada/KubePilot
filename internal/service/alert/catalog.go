@@ -20,8 +20,12 @@ var BuiltinMetricCatalog = []model.MetricDefinition{
 	{Key: "deployment.availability", Name: "Deployment 可用副本率", Description: "Deployment 可用副本与期望副本比值", Source: "builtin", ResourceTypes: `["deployment"]`, Unit: "%", Aggregation: "latest"},
 	{Key: "deployment.rollout", Name: "Deployment 发布状态", Description: "Deployment 发布是否完成", Source: "builtin", ResourceTypes: `["deployment"]`, Unit: "state", Aggregation: "latest"},
 	{Key: "service.backends", Name: "Service 后端数量", Description: "Service 可用后端地址数量", Source: "builtin", ResourceTypes: `["service"]`, Unit: "count", Aggregation: "latest"},
-	{Key: "pvc.usage", Name: "PVC 使用率", Description: "PVC 容量使用率（Prometheus）", Source: "prometheus", ResourceTypes: `["pvc"]`, Unit: "%", Aggregation: "latest"},
-	{Key: "ingress.http5xx", Name: "Ingress 5xx 比例", Description: "Ingress HTTP 5xx 请求比例（Prometheus）", Source: "prometheus", ResourceTypes: `["ingress"]`, Unit: "%", Aggregation: "rate"},
+	{Key: "pvc.usage", Name: "PVC 使用率", Description: "PVC 容量使用率（Prometheus）", Source: "prometheus", Query: `100 * (1 - kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes)`, ResourceTypes: `["pvc"]`, Unit: "%", Aggregation: "latest"},
+	{Key: "node.network.receive", Name: "节点网络接收速率", Description: "节点网络接收字节速率（Prometheus）", Source: "prometheus", Query: `sum by (instance) (rate(node_network_receive_bytes_total{device!~"lo|veth.*"}[5m]))`, ResourceTypes: `["node"]`, Unit: "bytes/s", Aggregation: "rate"},
+	{Key: "node.network.transmit", Name: "节点网络发送速率", Description: "节点网络发送字节速率（Prometheus）", Source: "prometheus", Query: `sum by (instance) (rate(node_network_transmit_bytes_total{device!~"lo|veth.*"}[5m]))`, ResourceTypes: `["node"]`, Unit: "bytes/s", Aggregation: "rate"},
+	{Key: "pod.network.receive", Name: "Pod 网络接收速率", Description: "Pod 网络接收字节速率（Prometheus）", Source: "prometheus", Query: `sum by (namespace,pod) (rate(container_network_receive_bytes_total[5m]))`, ResourceTypes: `["pod"]`, Unit: "bytes/s", Aggregation: "rate"},
+	{Key: "pod.network.transmit", Name: "Pod 网络发送速率", Description: "Pod 网络发送字节速率（Prometheus）", Source: "prometheus", Query: `sum by (namespace,pod) (rate(container_network_transmit_bytes_total[5m]))`, ResourceTypes: `["pod"]`, Unit: "bytes/s", Aggregation: "rate"},
+	{Key: "ingress.http5xx", Name: "Ingress 5xx 比例", Description: "Ingress HTTP 5xx 请求比例（Prometheus）", Source: "prometheus", Query: `sum(rate(nginx_ingress_controller_requests{status=~"5.."}[5m])) / clamp_min(sum(rate(nginx_ingress_controller_requests[5m])), 1) * 100`, ResourceTypes: `["ingress"]`, Unit: "%", Aggregation: "rate"},
 	{Key: "promql", Name: "PromQL 自定义指标", Description: "执行经过权限和超时限制的 PromQL", Source: "prometheus", ResourceTypes: `["cluster","node","pod","workload","service"]`, Unit: "custom", Aggregation: "query"},
 }
 
@@ -32,7 +36,7 @@ func EnsureMetricCatalog(db *gorm.DB) error {
 		if result.Error == nil && result.RowsAffected > 0 {
 			updates := map[string]any{
 				"name": definition.Name, "description": definition.Description,
-				"source": definition.Source, "resource_types": definition.ResourceTypes,
+				"source": definition.Source, "query": definition.Query, "resource_types": definition.ResourceTypes,
 				"unit": definition.Unit, "aggregation": definition.Aggregation,
 				"recommended": definition.Recommended, "enabled": true,
 			}

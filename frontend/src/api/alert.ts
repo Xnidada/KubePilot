@@ -77,6 +77,14 @@ export interface Incident {
   status: string
   summary: string
   owner_id?: number
+  assigned_at?: string | null
+  alert_count?: number
+  suppressed_count?: number
+  escalation_level?: number
+  mtta_seconds?: number
+  mttr_seconds?: number
+  correlation_key?: string
+  root_cause?: string
   ai_status?: string
   ai_report?: string
   first_seen_at: string
@@ -204,8 +212,12 @@ export const getAlertIncidents = (page = 1, size = 20, params?: { status?: strin
   get<{ code: number; data: Incident[]; total: number }>('/alerts/incidents', { params: { page, size, ...params } })
 
 export const acknowledgeIncident = (id: number) => post(`/alerts/incidents/${id}/ack`)
+export const assignIncident = (id: number, owner_id?: number) => post(`/alerts/incidents/${id}/assign`, { owner_id: owner_id || null })
+export const escalateIncident = (id: number, data?: { level?: number; reason?: string }) => post(`/alerts/incidents/${id}/escalate`, data || {})
+export const getIncidentCorrelation = (id: number) => get<{ code: number; data: any }>(`/alerts/incidents/${id}/correlation`)
 export const generateIncidentAIReport = (id: number) => post(`/alerts/incidents/${id}/ai-report`)
 export const getAlertOverview = () => get<{ code: number; data: Record<string, number> }>('/alerts/overview')
+export const getAlertAnalytics = (hours = 24) => get<{ code: number; data: Record<string, any> }>('/alerts/analytics', { params: { hours } })
 
 export interface AlertSilence {
   id: number
@@ -224,3 +236,16 @@ export const deleteAlertSilence = (id: number) => del(`/alerts/silences/${id}`)
 export const getAlertMaintenanceWindows = () => get<{ code: number; data: AlertMaintenanceWindow[] }>('/alerts/maintenance-windows')
 export const createAlertMaintenanceWindow = (data: { name: string; matchers: Record<string, string>; reason?: string; starts_at: string; ends_at: string }) => post('/alerts/maintenance-windows', data)
 export const deleteAlertMaintenanceWindow = (id: number) => del(`/alerts/maintenance-windows/${id}`)
+
+export interface AlertEscalationPolicy {
+  id: number
+  name: string
+  severity: string
+  delay_seconds: number
+  channels: string
+  max_level: number
+  enabled: boolean
+}
+export const getAlertEscalationPolicies = () => get<{ code: number; data: AlertEscalationPolicy[] }>('/alerts/escalation-policies')
+export const createAlertEscalationPolicy = (data: { name: string; severity?: string; delay_seconds: number; channels?: number[]; max_level?: number; enabled?: boolean }) => post('/alerts/escalation-policies', data)
+export const deleteAlertEscalationPolicy = (id: number) => del(`/alerts/escalation-policies/${id}`)

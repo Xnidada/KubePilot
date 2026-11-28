@@ -33,6 +33,7 @@ import {
   AlertRule,
   AlertSilence,
   AlertMaintenanceWindow,
+  AlertEscalationPolicy,
   Incident,
   MetricDefinition,
   NotificationChannel,
@@ -49,6 +50,8 @@ import {
   updateAlertRule,
   updateNotificationChannel,
   acknowledgeIncident,
+  assignIncident,
+  escalateIncident,
   createAlertSilence,
   createAlertMaintenanceWindow,
   deleteAlertSilence,
@@ -56,8 +59,12 @@ import {
   generateIncidentAIReport,
   getAlertIncidents,
   getAlertOverview,
+  getAlertAnalytics,
   getAlertSilences,
   getAlertMaintenanceWindows,
+  getAlertEscalationPolicies,
+  createAlertEscalationPolicy,
+  deleteAlertEscalationPolicy,
   getMetricDefinitions,
   queryMetric,
 } from '../../api/alert'
@@ -67,7 +74,7 @@ import { useAuthStore } from '../../stores/auth'
 
 const { Title, Text } = Typography
 
-const ALERT_TABS = ['overview', 'rules', 'incidents', 'history', 'metrics', 'silences', 'channels'] as const
+const ALERT_TABS = ['overview', 'analytics', 'rules', 'incidents', 'history', 'metrics', 'silences', 'escalation', 'channels'] as const
 
 const parseChannelConfig = (raw?: string) => {
   if (!raw) return { webhook_url: '', secret: '' }
@@ -97,25 +104,33 @@ const Alerts: React.FC = () => {
   const [channels, setChannels] = useState<NotificationChannel[]>([])
   const [clusters, setClusters] = useState<Cluster[]>([])
   const [overview, setOverview] = useState<Record<string, number>>({})
+  const [analytics, setAnalytics] = useState<Record<string, any>>({})
   const [incidents, setIncidents] = useState<Incident[]>([])
   const [incidentsTotal, setIncidentsTotal] = useState(0)
   const [incidentPage, setIncidentPage] = useState(1)
   const [metrics, setMetrics] = useState<MetricDefinition[]>([])
   const [silences, setSilences] = useState<AlertSilence[]>([])
   const [maintenanceWindows, setMaintenanceWindows] = useState<AlertMaintenanceWindow[]>([])
+  const [escalationPolicies, setEscalationPolicies] = useState<AlertEscalationPolicy[]>([])
   const [metricQuery, setMetricQuery] = useState('')
+  const [metricStart, setMetricStart] = useState('')
+  const [metricEnd, setMetricEnd] = useState('')
+  const [metricStep, setMetricStep] = useState('60s')
   const [metricResult, setMetricResult] = useState<unknown>(null)
 
   const [ruleModalOpen, setRuleModalOpen] = useState(false)
   const [editingRule, setEditingRule] = useState<AlertRule | null>(null)
   const [channelModalOpen, setChannelModalOpen] = useState(false)
   const [editingChannel, setEditingChannel] = useState<NotificationChannel | null>(null)
+  const [policyModalOpen, setPolicyModalOpen] = useState(false)
 
   const [ruleForm] = Form.useForm()
   const [channelForm] = Form.useForm()
+  const [policyForm] = Form.useForm()
   const channelType = Form.useWatch('type', channelForm)
 
   const fetchOverview = useCallback(async () => { try { const res = await getAlertOverview(); setOverview(res.data || {}) } catch { message.error('加载告警总览失败') } }, [])
+  const fetchAnalytics = useCallback(async () => { try { const res = await getAlertAnalytics(24); setAnalytics(res.data || {}) } catch { message.error('加载告警分析失败') } }, [])
   const fetchIncidents = useCallback(async (page = 1) => { setLoading(true); try { const res = await getAlertIncidents(page, 20); setIncidents(res.data || []); setIncidentsTotal(res.total || 0); setIncidentPage(page) } catch { message.error('加载事件失败') } finally { setLoading(false) } }, [])
   const fetchMetrics = useCallback(async () => { setLoading(true); try { const res = await getMetricDefinitions(); setMetrics(res.data || []) } catch { message.error('加载指标目录失败') } finally { setLoading(false) } }, [])
   const fetchSilences = useCallback(async () => {
@@ -126,6 +141,7 @@ const Alerts: React.FC = () => {
       setMaintenanceWindows(maintenanceRes.data || [])
     } catch { message.error('加载静默与维护窗口失败') } finally { setLoading(false) }
   }, [])
+  const fetchEscalationPolicies = useCallback(async () => { setLoading(true); try { const res = await getAlertEscalationPolicies(); setEscalationPolicies(res.data || []) } catch { message.error('加载升级策略失败') } finally { setLoading(false) } }, [])
 
   const fetchClusters = useCallback(async () => {
     try {
@@ -197,10 +213,12 @@ const Alerts: React.FC = () => {
   useEffect(() => {
     if (activeTab === 'rules') fetchRules(1)
     else if (activeTab === 'overview') fetchOverview()
+    else if (activeTab === 'analytics') fetchAnalytics()
     else if (activeTab === 'incidents') fetchIncidents(1)
     else if (activeTab === 'history') fetchHistory(1)
     else if (activeTab === 'metrics') fetchMetrics()
     else if (activeTab === 'silences') fetchSilences()
+    else if (activeTab === 'escalation') fetchEscalationPolicies()
     else fetchChannels()
     // 仅在切换 Tab 时自动加载；分页由表格 onChange 触发
   }, [activeTab])
@@ -355,6 +373,8 @@ const Alerts: React.FC = () => {
   }
 
   const handleAcknowledgeIncident = async (id: number) => { try { await acknowledgeIncident(id); message.success('事件已确认'); fetchIncidents(incidentPage) } catch { message.error('确认事件失败') } }
+  const handleAssignIncident = async (id: number) => { const raw = window.prompt('请输入分派用户 ID，留空表示取消分派'); if (raw === null) return; try { await assignIncident(id, raw.trim() ? Number(raw) : undefined); message.success('事件分派已更新'); fetchIncidents(incidentPage) } catch { message.error('事件分派失败') } }
+  const handleEscalateIncident = async (id: number) => { try { await escalateIncident(id, { reason: '控制台人工升级' }); message.success('事件已升级'); fetchIncidents(incidentPage) } catch { message.error('事件升级失败') } }
   const handleIncidentAI = async (id: number) => { try { await generateIncidentAIReport(id); message.success('AI 事件分析已开始') } catch { message.error('启动 AI 分析失败') } }
   const handleCreateMaintenanceWindow = async () => {
     const starts = new Date()
@@ -368,7 +388,8 @@ const Alerts: React.FC = () => {
   }
   const handleDeleteSilence = async (id: number) => { try { await deleteAlertSilence(id); message.success('已删除静默规则'); fetchSilences() } catch { message.error('删除静默规则失败') } }
   const handleDeleteMaintenanceWindow = async (id: number) => { try { await deleteAlertMaintenanceWindow(id); message.success('已删除维护窗口'); fetchSilences() } catch { message.error('删除维护窗口失败') } }
-  const handleMetricQuery = async () => { if (!metricQuery.trim()) return; try { const result = await queryMetric(metricQuery); setMetricResult(result); } catch { message.error('PromQL 查询失败') } }
+  const handleCreateEscalationPolicy = async () => { try { const values = await policyForm.validateFields(); await createAlertEscalationPolicy(values); message.success('升级策略已创建'); setPolicyModalOpen(false); policyForm.resetFields(); fetchEscalationPolicies() } catch (e: any) { if (!e?.errorFields) message.error('创建升级策略失败') } }
+  const handleMetricQuery = async () => { if (!metricQuery.trim()) return; try { const result = await queryMetric(metricQuery, metricStart || metricEnd ? { start: metricStart || undefined, end: metricEnd || undefined, step: metricStep || undefined } : undefined); setMetricResult(result); } catch { message.error('PromQL 查询失败') } }
 
   const ruleColumns: ColumnsType<AlertRule> = [
     { title: '名称', dataIndex: 'name', key: 'name' },
@@ -537,9 +558,11 @@ const Alerts: React.FC = () => {
     { title: '集群', dataIndex: 'cluster_id', key: 'cluster_id' },
     { title: '级别', dataIndex: 'severity', key: 'severity', render: (v) => <Tag color={v === 'critical' ? 'red' : v === 'high' ? 'orange' : 'blue'}>{v}</Tag> },
     { title: '状态', dataIndex: 'status', key: 'status', render: (v) => <Tag>{v}</Tag> },
+    { title: '告警数', dataIndex: 'alert_count', key: 'alert_count', render: (v) => v || 0 },
+    { title: '升级级别', dataIndex: 'escalation_level', key: 'escalation_level', render: (v) => `L${v || 0}` },
     { title: '首次发现', dataIndex: 'first_seen_at', key: 'first_seen_at', render: (v) => new Date(v).toLocaleString() },
     { title: '最近发现', dataIndex: 'last_seen_at', key: 'last_seen_at', render: (v) => new Date(v).toLocaleString() },
-    { title: '操作', key: 'actions', render: (_, row) => <Space><Button size="small" onClick={() => handleAcknowledgeIncident(row.id)} disabled={row.status !== 'open'}>确认</Button><Button size="small" onClick={() => handleIncidentAI(row.id)}>AI 分析</Button></Space> },
+    { title: '操作', key: 'actions', render: (_, row) => <Space><Button size="small" onClick={() => handleAcknowledgeIncident(row.id)} disabled={row.status !== 'open'}>确认</Button><Button size="small" onClick={() => handleAssignIncident(row.id)}>分派</Button><Button size="small" onClick={() => handleEscalateIncident(row.id)}>升级</Button><Button size="small" onClick={() => handleIncidentAI(row.id)}>AI 分析</Button></Space> },
   ]
 
   const metricColumns: ColumnsType<MetricDefinition> = [
@@ -573,10 +596,12 @@ const Alerts: React.FC = () => {
           onClick={() => {
             if (activeTab === 'rules') fetchRules(rulesPage)
             else if (activeTab === 'overview') fetchOverview()
+            else if (activeTab === 'analytics') fetchAnalytics()
             else if (activeTab === 'incidents') fetchIncidents(incidentPage)
             else if (activeTab === 'history') fetchHistory(historyPage)
             else if (activeTab === 'metrics') fetchMetrics()
             else if (activeTab === 'silences') fetchSilences()
+            else if (activeTab === 'escalation') fetchEscalationPolicies()
             else fetchChannels()
           }}
         >
@@ -605,6 +630,19 @@ const Alerts: React.FC = () => {
                     <Descriptions.Item label="告警状态">告警事件支持确认、恢复、静默和 AI 分析</Descriptions.Item>
                     <Descriptions.Item label="指标来源">内置 Kubernetes 指标 + Prometheus/VictoriaMetrics</Descriptions.Item>
                   </Descriptions>
+                </Space>
+              ),
+            },
+            {
+              key: 'analytics',
+              label: '运营分析',
+              children: (
+                <Space wrap size="large">
+                  <Card><Statistic title="MTTA（秒）" value={Math.round(analytics.mtta_seconds || 0)} /></Card>
+                  <Card><Statistic title="MTTR（秒）" value={Math.round(analytics.mttr_seconds || 0)} /></Card>
+                  <Card><Statistic title="噪声率" value={`${((analytics.noise_rate || 0) * 100).toFixed(1)}%`} /></Card>
+                  <Card><Statistic title="窗口告警" value={analytics.total_alerts || 0} /></Card>
+                  <Card><Statistic title="风暴抑制" value={analytics.suppressed_alerts || 0} /></Card>
                 </Space>
               ),
             },
@@ -669,7 +707,7 @@ const Alerts: React.FC = () => {
               label: '指标目录',
               children: (
                 <Space direction="vertical" style={{ width: '100%' }}>
-                  <Space.Compact style={{ width: '100%' }}><Input value={metricQuery} onChange={(e) => setMetricQuery(e.target.value)} placeholder="输入 PromQL，例如 up" /><Button type="primary" onClick={handleMetricQuery}>查询</Button></Space.Compact>
+                  <Space.Compact style={{ width: '100%' }}><Input value={metricQuery} onChange={(e) => setMetricQuery(e.target.value)} placeholder="输入 PromQL，例如 up" /><Input value={metricStart} onChange={(e) => setMetricStart(e.target.value)} placeholder="start（可选）" /><Input value={metricEnd} onChange={(e) => setMetricEnd(e.target.value)} placeholder="end（可选）" /><Input value={metricStep} onChange={(e) => setMetricStep(e.target.value)} placeholder="step" style={{ width: 90 }} /><Button type="primary" onClick={handleMetricQuery}>查询</Button></Space.Compact>
                   {metricResult != null && <pre style={{ maxHeight: 240, overflow: 'auto', background: '#f5f5f5', padding: 12 }}>{JSON.stringify(metricResult, null, 2)}</pre>}
                   <Table rowKey="key" loading={loading} columns={metricColumns} dataSource={metrics} pagination={false} />
                 </Space>
@@ -682,6 +720,29 @@ const Alerts: React.FC = () => {
                 <>
                   <div style={{ marginBottom: 12 }}><Space><Button type="primary" onClick={handleCreateMaintenanceWindow}>创建 1 小时维护窗口</Button><Button onClick={handleCreateSilence}>创建 1 小时静默</Button></Space></div>
                   <Table rowKey={(row) => `${row.kind}-${row.id}`} loading={loading} columns={silenceColumns} dataSource={[...silences.map((row) => ({ ...row, kind: '静默' })), ...maintenanceWindows.map((row) => ({ ...row, kind: '维护窗口' }))]} pagination={false} />
+                </>
+              ),
+            },
+            {
+              key: 'escalation',
+              label: '升级策略',
+              children: (
+                <>
+                  <div style={{ marginBottom: 12 }}><Button type="primary" icon={<PlusOutlined />} onClick={() => { policyForm.resetFields(); policyForm.setFieldsValue({ severity: 'high', delay_seconds: 300, max_level: 3, enabled: true, channels: [] }); setPolicyModalOpen(true) }}>新建升级策略</Button></div>
+                  <Table
+                    rowKey="id"
+                    loading={loading}
+                    dataSource={escalationPolicies}
+                    pagination={false}
+                    columns={[
+                    { title: '名称', dataIndex: 'name', key: 'name' },
+                    { title: '级别', dataIndex: 'severity', key: 'severity', render: (v: string) => v || '全部' },
+                    { title: '延迟（秒）', dataIndex: 'delay_seconds', key: 'delay_seconds' },
+                    { title: '最大级别', dataIndex: 'max_level', key: 'max_level', render: (v: number) => `L${v}` },
+                    { title: '状态', dataIndex: 'enabled', key: 'enabled', render: (v: boolean) => <Tag color={v ? 'green' : 'default'}>{v ? '启用' : '停用'}</Tag> },
+                    { title: '操作', key: 'actions', render: (_: unknown, row: AlertEscalationPolicy) => <Button danger size="small" onClick={async () => { try { await deleteAlertEscalationPolicy(row.id); fetchEscalationPolicies() } catch { message.error('删除升级策略失败') } }}>删除</Button> },
+                    ]}
+                  />
                 </>
               ),
             },
@@ -761,9 +822,21 @@ const Alerts: React.FC = () => {
           <Space style={{ display: 'flex' }} size="middle">
             <Form.Item name="metric" label="指标" rules={[{ required: true }]} style={{ flex: 1 }}>
               <Select
+                showSearch
                 options={[
                   { value: 'cpu', label: 'CPU' },
                   { value: 'memory', label: 'Memory' },
+                  { value: 'node.condition', label: 'Node 健康状态' },
+                  { value: 'pod.restarts', label: 'Pod 重启次数' },
+                  { value: 'pod.ready', label: 'Pod Ready' },
+                  { value: 'deployment.availability', label: 'Deployment 可用率' },
+                  { value: 'deployment.rollout', label: 'Deployment 发布状态' },
+                  { value: 'service.backends', label: 'Service 后端数' },
+                  { value: 'pvc.usage', label: 'PVC 使用率' },
+                  { value: 'node.network.receive', label: '节点网络接收' },
+                  { value: 'node.network.transmit', label: '节点网络发送' },
+                  { value: 'pod.network.receive', label: 'Pod 网络接收' },
+                  { value: 'pod.network.transmit', label: 'Pod 网络发送' },
                 ]}
               />
             </Form.Item>
@@ -847,6 +920,24 @@ const Alerts: React.FC = () => {
           <Text type="secondary">
             将保存为 JSON：{`{"webhook_url":"...","secret":""}`}
           </Text>
+        </Form>
+      </Modal>
+
+      <Modal
+        title="新建升级策略"
+        open={policyModalOpen}
+        onCancel={() => setPolicyModalOpen(false)}
+        onOk={handleCreateEscalationPolicy}
+        destroyOnClose
+      >
+        <Form form={policyForm} layout="vertical">
+          <Form.Item name="name" label="名称" rules={[{ required: true }]}><Input placeholder="例如：高优先级 5 分钟升级" /></Form.Item>
+          <Space style={{ display: 'flex' }} size="middle">
+            <Form.Item name="severity" label="严重级别" style={{ flex: 1 }}><Select options={[{ value: '', label: '全部' }, 'critical', 'high', 'warning', 'info'].map((v) => typeof v === 'string' ? { value: v, label: v } : v)} /></Form.Item>
+            <Form.Item name="delay_seconds" label="延迟（秒）" rules={[{ required: true, min: 1 }]} style={{ flex: 1 }}><InputNumber min={1} style={{ width: '100%' }} /></Form.Item>
+            <Form.Item name="max_level" label="最大级别" style={{ flex: 1 }}><InputNumber min={1} max={10} style={{ width: '100%' }} /></Form.Item>
+          </Space>
+          <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
         </Form>
       </Modal>
     </div>

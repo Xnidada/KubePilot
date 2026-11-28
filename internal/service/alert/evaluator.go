@@ -37,11 +37,15 @@ type breachKey struct {
 }
 
 type Evaluator struct {
-	db            *gorm.DB
-	notifier      *Notifier
-	interval      time.Duration
-	prometheusURL string
-	httpClient    *http.Client
+	db             *gorm.DB
+	notifier       *Notifier
+	interval       time.Duration
+	prometheusURL  string
+	httpClient     *http.Client
+	stormEnabled   bool
+	stormWindow    time.Duration
+	stormThreshold int
+	stormSuppress  bool
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -58,13 +62,34 @@ func NewEvaluator(db *gorm.DB, interval time.Duration, prometheusURL ...string) 
 		endpoint = strings.TrimRight(strings.TrimSpace(prometheusURL[0]), "/")
 	}
 	return &Evaluator{
-		db:            db,
-		notifier:      NewNotifier(db),
-		interval:      interval,
-		prometheusURL: endpoint,
-		httpClient:    &http.Client{Timeout: 20 * time.Second},
-		pending:       make(map[breachKey]time.Time),
+		db:             db,
+		notifier:       NewNotifier(db),
+		interval:       interval,
+		prometheusURL:  endpoint,
+		httpClient:     &http.Client{Timeout: 20 * time.Second},
+		pending:        make(map[breachKey]time.Time),
+		stormEnabled:   true,
+		stormWindow:    5 * time.Minute,
+		stormThreshold: 10,
+		stormSuppress:  true,
 	}
+}
+
+// SetStormPolicy configures duplicate-alert suppression without changing the
+// constructor used by existing callers and tests.
+func (e *Evaluator) SetStormPolicy(enabled bool, window time.Duration, threshold int, suppress bool) {
+	if window <= 0 {
+		window = 5 * time.Minute
+	}
+	if threshold < 1 {
+		threshold = 10
+	}
+	e.mu.Lock()
+	e.stormEnabled = enabled
+	e.stormWindow = window
+	e.stormThreshold = threshold
+	e.stormSuppress = suppress
+	e.mu.Unlock()
 }
 
 func (e *Evaluator) Start() {
@@ -122,6 +147,53 @@ func (e *Evaluator) EvaluateAll(ctx context.Context) {
 			return
 		}
 		e.evaluateRule(ctx, &rules[i])
+	}
+	e.processEscalations(ctx)
+}
+
+func (e *Evaluator) processEscalations(ctx context.Context) {
+	var policies []model.AlertEscalationPolicy
+	if err := e.db.Where("enabled = ?", true).Order("id ASC").Find(&policies).Error; err != nil {
+		return
+	}
+	now := time.Now()
+	for _, policy := range policies {
+		if policy.DelaySeconds <= 0 {
+			continue
+		}
+		maxLevel := policy.MaxLevel
+		if maxLevel <= 0 {
+			maxLevel = 3
+		}
+		query := e.db.Where("status IN ? AND escalation_level < ?", []string{"open", "firing", "acknowledged"}, maxLevel)
+		if strings.TrimSpace(policy.Severity) != "" {
+			query = query.Where("severity = ?", normalizedSeverity(policy.Severity))
+		}
+		var incidents []model.Incident
+		if err := query.Find(&incidents).Error; err != nil {
+			continue
+		}
+		for i := range incidents {
+			incident := &incidents[i]
+			if now.Sub(incident.FirstSeenAt) < time.Duration(policy.DelaySeconds)*time.Second {
+				continue
+			}
+			if incident.LastEscalatedAt != nil && now.Sub(*incident.LastEscalatedAt) < time.Duration(policy.DelaySeconds)*time.Second {
+				continue
+			}
+			level := incident.EscalationLevel + 1
+			updates := map[string]any{"escalation_level": level, "last_escalated_at": now}
+			if err := e.db.Model(incident).Updates(updates).Error; err != nil {
+				continue
+			}
+			details, _ := json.Marshal(map[string]any{"policy_id": policy.ID, "level": level, "reason": "incident exceeded escalation delay"})
+			_ = e.db.Create(&model.IncidentTimeline{IncidentID: incident.ID, EventType: "escalated", Details: string(details), CreatedAt: now}).Error
+			channels := ParseChannelIDs(policy.Channels)
+			if len(channels) > 0 {
+				message := fmt.Sprintf("Incident #%d 已升级至 L%d：%s", incident.ID, level, incident.Title)
+				_ = e.notifier.Notify(ctx, channels, "[KubePilot] 告警升级", message, "escalated", nil)
+			}
+		}
 	}
 }
 
@@ -382,6 +454,26 @@ func (e *Evaluator) collectSamples(ctx context.Context, client *k8s.ClusterClien
 	}
 	resourceType := strings.ToLower(strings.TrimSpace(rule.Resource))
 	// Resource 字段存的是类型（node/pod/deployment）或具体名称；优先按类型语义处理
+	rawMetric := strings.ToLower(strings.TrimSpace(rule.Metric))
+	switch rawMetric {
+	case "node.condition":
+		return e.collectNodeConditionSamples(ctx, client, rule)
+	case "pod.restarts", "pod.ready":
+		if strings.TrimSpace(rule.Namespace) == "" {
+			return nil, fmt.Errorf("pod metric %s requires namespace", rule.Metric)
+		}
+		return e.collectPodStateSamples(ctx, client, rule, rawMetric)
+	case "deployment.availability", "deployment.rollout":
+		if strings.TrimSpace(rule.Namespace) == "" {
+			return nil, fmt.Errorf("deployment metric %s requires namespace", rule.Metric)
+		}
+		return e.collectDeploymentStateSamples(ctx, client, rule, rawMetric)
+	case "service.backends":
+		if strings.TrimSpace(rule.Namespace) == "" {
+			return nil, fmt.Errorf("service metric %s requires namespace", rule.Metric)
+		}
+		return e.collectServiceBackendSamples(ctx, client, rule)
+	}
 	metric := builtinMetricName(rule.Metric)
 	if metric != "cpu" && metric != "memory" {
 		return nil, fmt.Errorf("unsupported metric %q", rule.Metric)
@@ -410,6 +502,120 @@ func (e *Evaluator) collectSamples(ctx context.Context, client *k8s.ClusterClien
 		}
 		return e.collectPodSamples(ctx, client, rule, metric, resourceType)
 	}
+}
+
+func selectorForRule(rule *model.AlertRule) string {
+	raw := strings.TrimSpace(rule.Selector)
+	if raw == "" {
+		return ""
+	}
+	var values map[string]string
+	if json.Unmarshal([]byte(raw), &values) == nil && len(values) > 0 {
+		return labels.SelectorFromSet(labels.Set(values)).String()
+	}
+	return raw
+}
+
+func (e *Evaluator) collectNodeConditionSamples(ctx context.Context, client *k8s.ClusterClient, rule *model.AlertRule) ([]metricSample, error) {
+	nodes, err := client.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{LabelSelector: selectorForRule(rule)})
+	if err != nil {
+		return nil, err
+	}
+	name := strings.TrimSpace(rule.Resource)
+	result := make([]metricSample, 0, len(nodes.Items))
+	for _, node := range nodes.Items {
+		if name != "" && name != "node" && name != "nodes" && node.Name != name {
+			continue
+		}
+		value := 0.0
+		for _, condition := range node.Status.Conditions {
+			if condition.Type == "Ready" && condition.Status == "True" {
+				value = 1
+				break
+			}
+		}
+		result = append(result, metricSample{Resource: node.Name, Value: value})
+	}
+	return result, nil
+}
+
+func (e *Evaluator) collectPodStateSamples(ctx context.Context, client *k8s.ClusterClient, rule *model.AlertRule, metric string) ([]metricSample, error) {
+	pods, err := client.Clientset.CoreV1().Pods(rule.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selectorForRule(rule)})
+	if err != nil {
+		return nil, err
+	}
+	name := strings.TrimSpace(rule.Resource)
+	result := make([]metricSample, 0, len(pods.Items))
+	for _, pod := range pods.Items {
+		if name != "" && name != "pod" && name != "pods" && pod.Name != name {
+			continue
+		}
+		value := 0.0
+		if metric == "pod.restarts" {
+			for _, status := range pod.Status.ContainerStatuses {
+				value += float64(status.RestartCount)
+			}
+		} else {
+			for _, condition := range pod.Status.Conditions {
+				if condition.Type == "Ready" && condition.Status == "True" {
+					value = 1
+					break
+				}
+			}
+		}
+		result = append(result, metricSample{Namespace: pod.Namespace, Resource: pod.Name, Value: value})
+	}
+	return result, nil
+}
+
+func (e *Evaluator) collectDeploymentStateSamples(ctx context.Context, client *k8s.ClusterClient, rule *model.AlertRule, metric string) ([]metricSample, error) {
+	deployments, err := client.Clientset.AppsV1().Deployments(rule.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selectorForRule(rule)})
+	if err != nil {
+		return nil, err
+	}
+	name := strings.TrimSpace(rule.Resource)
+	result := make([]metricSample, 0, len(deployments.Items))
+	for _, deployment := range deployments.Items {
+		if name != "" && name != "deployment" && name != "deployments" && name != "deploy" && deployment.Name != name {
+			continue
+		}
+		value := 0.0
+		desired := int32(1)
+		if deployment.Spec.Replicas != nil {
+			desired = *deployment.Spec.Replicas
+		}
+		if metric == "deployment.availability" {
+			if desired <= 0 {
+				value = 100
+			} else {
+				value = round2(float64(deployment.Status.AvailableReplicas) / float64(desired) * 100)
+			}
+		} else if deployment.Status.ObservedGeneration >= deployment.Generation && deployment.Status.UpdatedReplicas >= desired && deployment.Status.AvailableReplicas >= desired {
+			value = 1
+		}
+		result = append(result, metricSample{Namespace: deployment.Namespace, Resource: deployment.Name, Value: value})
+	}
+	return result, nil
+}
+
+func (e *Evaluator) collectServiceBackendSamples(ctx context.Context, client *k8s.ClusterClient, rule *model.AlertRule) ([]metricSample, error) {
+	endpoints, err := client.Clientset.CoreV1().Endpoints(rule.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selectorForRule(rule)})
+	if err != nil {
+		return nil, err
+	}
+	name := strings.TrimSpace(rule.Resource)
+	result := make([]metricSample, 0, len(endpoints.Items))
+	for _, endpoint := range endpoints.Items {
+		if name != "" && name != "service" && name != "services" && endpoint.Name != name {
+			continue
+		}
+		count := 0
+		for _, subset := range endpoint.Subsets {
+			count += len(subset.Addresses)
+		}
+		result = append(result, metricSample{Namespace: endpoint.Namespace, Resource: endpoint.Name, Value: float64(count)})
+	}
+	return result, nil
 }
 
 // builtinMetricName accepts both the compact names used by legacy rules and
@@ -508,7 +714,7 @@ func (e *Evaluator) collectPrometheusSamples(ctx context.Context, rule *model.Al
 }
 
 func (e *Evaluator) collectNodeSamples(ctx context.Context, client *k8s.ClusterClient, rule *model.AlertRule, metric string) ([]metricSample, error) {
-	nodes, err := client.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	nodes, err := client.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{LabelSelector: selectorForRule(rule)})
 	if err != nil {
 		return nil, err
 	}
@@ -570,6 +776,14 @@ func (e *Evaluator) collectNodeSamples(ctx context.Context, client *k8s.ClusterC
 
 func (e *Evaluator) collectPodSamples(ctx context.Context, client *k8s.ClusterClient, rule *model.AlertRule, metric, podName string) ([]metricSample, error) {
 	ns := rule.Namespace
+	pods, err := client.Clientset.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{LabelSelector: selectorForRule(rule)})
+	if err != nil {
+		return nil, err
+	}
+	allowed := make(map[string]struct{}, len(pods.Items))
+	for _, pod := range pods.Items {
+		allowed[pod.Name] = struct{}{}
+	}
 	podMetrics, err := client.MetricsClient.MetricsV1beta1().PodMetricses(ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("metrics-server unavailable: %w", err)
@@ -585,6 +799,9 @@ func (e *Evaluator) collectPodSamples(ctx context.Context, client *k8s.ClusterCl
 
 	samples := make([]metricSample, 0)
 	for _, pm := range podMetrics.Items {
+		if _, ok := allowed[pm.Name]; !ok {
+			continue
+		}
 		if podName != "" && pm.Name != podName {
 			continue
 		}
@@ -617,7 +834,7 @@ func (e *Evaluator) collectDeploymentSamples(ctx context.Context, client *k8s.Cl
 		deployName = rule.Resource
 	}
 
-	deploys, err := client.Clientset.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{})
+	deploys, err := client.Clientset.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{LabelSelector: selectorForRule(rule)})
 	if err != nil {
 		return nil, err
 	}
@@ -693,17 +910,18 @@ func (e *Evaluator) fire(ctx context.Context, rule *model.AlertRule, sample metr
 	}
 
 	history := &model.AlertHistory{
-		RuleID:      rule.ID,
-		ClusterID:   rule.ClusterID,
-		Namespace:   sample.Namespace,
-		Resource:    sample.Resource,
-		Message:     message,
-		Value:       sample.Value,
-		Fingerprint: fingerprint,
-		Severity:    normalizedSeverity(rule.Severity),
-		Status:      "firing",
-		State:       "open",
-		TriggeredAt: now,
+		RuleID:         rule.ID,
+		ClusterID:      rule.ClusterID,
+		Namespace:      sample.Namespace,
+		Resource:       sample.Resource,
+		Message:        message,
+		Value:          sample.Value,
+		Fingerprint:    fingerprint,
+		CorrelationKey: CorrelationKey(rule.ClusterID, rule.Namespace, rule.Labels, rule.Metric),
+		Severity:       normalizedSeverity(rule.Severity),
+		Status:         "firing",
+		State:          "open",
+		TriggeredAt:    now,
 	}
 	if err := e.db.Create(history).Error; err != nil {
 		logger.Error("failed to write alert history", zap.Error(err), zap.Uint("rule_id", rule.ID))
@@ -717,6 +935,9 @@ func (e *Evaluator) fire(ctx context.Context, rule *model.AlertRule, sample metr
 		_ = e.db.Save(state).Error
 	}
 	_ = e.upsertIncident(history)
+	if e.shouldSuppressStorm(history) {
+		return
+	}
 
 	_ = e.db.Model(rule).Update("last_alert", now).Error
 	rule.LastAlert = &now
@@ -768,7 +989,7 @@ func alertMatchersMatch(raw string, rule *model.AlertRule, sample metricSample) 
 
 func (e *Evaluator) resolve(ctx context.Context, rule *model.AlertRule, sample metricSample, state *model.AlertState, fingerprint string) {
 	now := time.Now()
-	history := &model.AlertHistory{RuleID: rule.ID, ClusterID: rule.ClusterID, Namespace: sample.Namespace, Resource: sample.Resource, Message: fmt.Sprintf("规则 %s 已恢复: %s 当前值 %.2f", rule.Name, sample.Resource, sample.Value), Value: sample.Value, Fingerprint: fingerprint, Severity: normalizedSeverity(rule.Severity), Status: "resolved", State: "closed", TriggeredAt: now, ResolvedAt: &now}
+	history := &model.AlertHistory{RuleID: rule.ID, ClusterID: rule.ClusterID, Namespace: sample.Namespace, Resource: sample.Resource, Message: fmt.Sprintf("规则 %s 已恢复: %s 当前值 %.2f", rule.Name, sample.Resource, sample.Value), Value: sample.Value, Fingerprint: fingerprint, CorrelationKey: CorrelationKey(rule.ClusterID, rule.Namespace, rule.Labels, rule.Metric), Labels: rule.Labels, Severity: normalizedSeverity(rule.Severity), Status: "resolved", State: "closed", TriggeredAt: now, ResolvedAt: &now}
 	if err := e.db.Create(history).Error; err != nil {
 		logger.Warn("failed to persist alert recovery", zap.Error(err))
 		return
@@ -787,28 +1008,110 @@ func (e *Evaluator) resolve(ctx context.Context, rule *model.AlertRule, sample m
 
 func (e *Evaluator) upsertIncident(history *model.AlertHistory) error {
 	var incident model.Incident
-	result := e.db.Where("fingerprint = ? AND status IN ?", history.Fingerprint, []string{"open", "firing", "acknowledged"}).First(&incident)
+	active := e.db.Where("status IN ?", []string{"open", "firing", "acknowledged"})
+	if strings.TrimSpace(history.CorrelationKey) != "" {
+		active = active.Where("correlation_key = ? OR fingerprint = ?", history.CorrelationKey, history.Fingerprint)
+	} else {
+		active = active.Where("fingerprint = ?", history.Fingerprint)
+	}
+	result := active.First(&incident)
 	if history.Status == "resolved" {
 		if result.Error == nil {
 			now := time.Now()
-			return e.db.Model(&incident).Updates(map[string]any{"status": "resolved", "resolved_at": now, "last_seen_at": now}).Error
+			var activeAlerts int64
+			_ = e.db.Model(&model.AlertHistory{}).Where("incident_id = ? AND status = ? AND state IN ?", incident.ID, "firing", []string{"open", "acknowledged"}).Count(&activeAlerts).Error
+			history.IncidentID = &incident.ID
+			_ = e.db.Model(history).Update("incident_id", incident.ID).Error
+			_ = e.db.Where("incident_id = ? AND history_id = ?", incident.ID, history.ID).FirstOrCreate(&model.IncidentAlert{IncidentID: incident.ID, HistoryID: history.ID}).Error
+			if activeAlerts > 0 {
+				return e.db.Model(&incident).Updates(map[string]any{"last_seen_at": now}).Error
+			}
+			mttr := int64(now.Sub(incident.FirstSeenAt).Seconds())
+			return e.db.Model(&incident).Updates(map[string]any{"status": "resolved", "resolved_at": now, "last_seen_at": now, "mttr_seconds": mttr}).Error
 		}
 		return nil
 	}
 	now := time.Now()
 	if result.Error == gorm.ErrRecordNotFound {
-		incident = model.Incident{ClusterID: history.ClusterID, Title: history.Message, Severity: normalizedSeverity(history.Severity), Status: "open", Fingerprint: history.Fingerprint, Summary: history.Message, FirstSeenAt: now, LastSeenAt: now}
+		incident = model.Incident{ClusterID: history.ClusterID, Title: history.Message, Severity: normalizedSeverity(history.Severity), Status: "open", Fingerprint: history.Fingerprint, CorrelationKey: history.CorrelationKey, Summary: history.Message, FirstSeenAt: now, LastSeenAt: now, AlertCount: 1}
 		if err := e.db.Create(&incident).Error; err != nil {
 			return err
 		}
 	} else if result.Error == nil {
-		_ = e.db.Model(&incident).Updates(map[string]any{"last_seen_at": now, "severity": normalizedSeverity(history.Severity)}).Error
+		_ = e.db.Model(&incident).Updates(map[string]any{"last_seen_at": now, "severity": normalizedSeverity(history.Severity), "alert_count": gorm.Expr("alert_count + ?", 1)}).Error
 	} else {
 		return result.Error
 	}
 	history.IncidentID = &incident.ID
 	_ = e.db.Model(history).Update("incident_id", incident.ID).Error
 	return e.db.Where("incident_id = ? AND history_id = ?", incident.ID, history.ID).FirstOrCreate(&model.IncidentAlert{IncidentID: incident.ID, HistoryID: history.ID}).Error
+}
+
+func (e *Evaluator) shouldSuppressStorm(history *model.AlertHistory) bool {
+	e.mu.Lock()
+	enabled, window, threshold, suppress := e.stormEnabled, e.stormWindow, e.stormThreshold, e.stormSuppress
+	e.mu.Unlock()
+	if !enabled || !suppress || threshold <= 0 {
+		return false
+	}
+	return SuppressStormHistory(e.db, history, window, threshold)
+}
+
+// SuppressStormHistory applies the default storm policy to externally ingested
+// Alertmanager events as well as evaluator-generated alerts.
+func SuppressStormHistory(db *gorm.DB, history *model.AlertHistory, window time.Duration, threshold int) bool {
+	if db == nil || history == nil || threshold <= 0 {
+		return false
+	}
+	if window <= 0 {
+		window = 5 * time.Minute
+	}
+	var count int64
+	db.Model(&model.AlertHistory{}).Where("fingerprint = ? AND status = ? AND triggered_at >= ?", history.Fingerprint, "firing", time.Now().Add(-window)).Count(&count)
+	if count <= int64(threshold) {
+		return false
+	}
+	_ = db.Model(history).Updates(map[string]any{"state": "suppressed"}).Error
+	if history.IncidentID != nil {
+		_ = db.Model(&model.Incident{}).Where("id = ?", *history.IncidentID).Updates(map[string]any{"suppressed_count": gorm.Expr("suppressed_count + ?", 1)}).Error
+		_ = db.Create(&model.IncidentTimeline{IncidentID: *history.IncidentID, EventType: "storm_suppressed", Details: fmt.Sprintf("fingerprint=%s count=%d window=%s", history.Fingerprint, count, window), CreatedAt: time.Now()}).Error
+	}
+	return true
+}
+
+func CorrelationKey(clusterID uint, namespace, labels, metric string) string {
+	values := map[string]string{"cluster_id": fmt.Sprint(clusterID), "namespace": namespace, "metric": metric}
+	var parsed map[string]string
+	if json.Unmarshal([]byte(labels), &parsed) == nil {
+		for _, key := range []string{"service", "workload", "app", "component", "team"} {
+			if value := strings.TrimSpace(parsed[key]); value != "" {
+				values[key] = value
+			}
+		}
+	}
+	dimensionKeys := []string{"service", "workload", "app", "component", "team"}
+	hasDimension := false
+	for _, key := range dimensionKeys {
+		if values[key] != "" {
+			hasDimension = true
+			break
+		}
+	}
+	keys := []string{"cluster_id", "namespace"}
+	if !hasDimension {
+		keys = append(keys, "metric")
+	}
+	keys = append(keys, dimensionKeys...)
+	var builder strings.Builder
+	for _, key := range keys {
+		if value := values[key]; value != "" {
+			builder.WriteString(key)
+			builder.WriteByte('=')
+			builder.WriteString(value)
+			builder.WriteByte(';')
+		}
+	}
+	return builder.String()
 }
 
 func normalizedSeverity(value string) string {
@@ -846,6 +1149,14 @@ func metricUnit(rule *model.AlertRule) string {
 			return "%"
 		}
 		return "Mi"
+	case "node.condition", "pod.ready", "deployment.rollout":
+		return "state"
+	case "pod.restarts", "service.backends":
+		return "count"
+	case "deployment.availability", "pvc.usage", "ingress.http5xx":
+		return "%"
+	case "node.network.receive", "node.network.transmit", "pod.network.receive", "pod.network.transmit":
+		return "bytes/s"
 	default:
 		return ""
 	}

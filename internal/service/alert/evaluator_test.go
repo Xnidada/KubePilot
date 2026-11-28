@@ -62,3 +62,14 @@ func TestNormalizedNoDataState(t *testing.T) {
 		}
 	}
 }
+
+func TestCorrelationKeyUsesStableDimensions(t *testing.T) {
+	first := CorrelationKey(1, "default", `{"app":"api","pod":"api-123"}`, "cpu")
+	second := CorrelationKey(1, "default", `{"app":"api","pod":"api-456"}`, "cpu")
+	if first != second {
+		t.Fatalf("resource-specific labels should not split correlation key: %q != %q", first, second)
+	}
+	if CorrelationKey(2, "default", `{"app":"api"}`, "cpu") == first {
+		t.Fatal("cluster must remain part of correlation key")
+	}
+}

@@ -69,6 +69,14 @@ metrics:
   prometheus_url: ""
   timeout: 20s
 
+# Alert storm governance. Repeated alerts with the same fingerprint are
+# grouped into one incident and notifications are suppressed after threshold.
+alert_storm:
+  enabled: true
+  window: 5m
+  threshold: 10
+  suppress_notifications: true
+
 # LLM Configuration (for AI features)
 llm:
   provider: "openai"  # openai or anthropic

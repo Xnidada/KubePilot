@@ -43,25 +43,26 @@ func (AlertRule) TableName() string {
 }
 
 type AlertHistory struct {
-	ID          uint       `json:"id" gorm:"primaryKey"`
-	RuleID      uint       `json:"rule_id" gorm:"index"` // 0 表示外部告警（如 Alertmanager）
-	ClusterID   uint       `json:"cluster_id" gorm:"index"`
-	Namespace   string     `json:"namespace" gorm:"size:64"`
-	Resource    string     `json:"resource" gorm:"size:128"`
-	Message     string     `json:"message" gorm:"type:text"`
-	Value       float64    `json:"value"`
-	Fingerprint string     `json:"fingerprint" gorm:"size:128;index"`
-	Severity    string     `json:"severity" gorm:"size:20;index"`
-	Labels      string     `json:"labels" gorm:"type:text"`
-	Status      string     `json:"status" gorm:"size:20;default:'firing'"` // firing, resolved
-	State       string     `json:"state" gorm:"size:20;default:'open'"`    // open, acknowledged, suppressed, closed
-	IncidentID  *uint      `json:"incident_id" gorm:"index"`
-	AckedBy     *uint      `json:"acked_by"`
-	AckedAt     *time.Time `json:"acked_at"`
-	TriggeredAt time.Time  `json:"triggered_at" gorm:"index"`
-	ResolvedAt  *time.Time `json:"resolved_at"`
-	Notified    bool       `json:"notified"`
-	NotifyAt    *time.Time `json:"notify_at"`
+	ID             uint       `json:"id" gorm:"primaryKey"`
+	RuleID         uint       `json:"rule_id" gorm:"index"` // 0 表示外部告警（如 Alertmanager）
+	ClusterID      uint       `json:"cluster_id" gorm:"index"`
+	Namespace      string     `json:"namespace" gorm:"size:64"`
+	Resource       string     `json:"resource" gorm:"size:128"`
+	Message        string     `json:"message" gorm:"type:text"`
+	Value          float64    `json:"value"`
+	Fingerprint    string     `json:"fingerprint" gorm:"size:128;index"`
+	Severity       string     `json:"severity" gorm:"size:20;index"`
+	Labels         string     `json:"labels" gorm:"type:text"`
+	CorrelationKey string     `json:"correlation_key" gorm:"size:256;index"`
+	Status         string     `json:"status" gorm:"size:20;default:'firing'"` // firing, resolved
+	State          string     `json:"state" gorm:"size:20;default:'open'"`    // open, acknowledged, suppressed, closed
+	IncidentID     *uint      `json:"incident_id" gorm:"index"`
+	AckedBy        *uint      `json:"acked_by"`
+	AckedAt        *time.Time `json:"acked_at"`
+	TriggeredAt    time.Time  `json:"triggered_at" gorm:"index"`
+	ResolvedAt     *time.Time `json:"resolved_at"`
+	Notified       bool       `json:"notified"`
+	NotifyAt       *time.Time `json:"notify_at"`
 }
 
 func (AlertHistory) TableName() string {
@@ -144,24 +145,33 @@ func (MetricDefinition) TableName() string { return "metric_definitions" }
 
 // Incident groups related alert histories into one operational event.
 type Incident struct {
-	ID          uint       `json:"id" gorm:"primaryKey"`
-	ClusterID   uint       `json:"cluster_id" gorm:"index"`
-	Title       string     `json:"title" gorm:"size:256"`
-	Severity    string     `json:"severity" gorm:"size:20;index"`
-	Status      string     `json:"status" gorm:"size:20;index"` // open, acknowledged, resolved, suppressed
-	Fingerprint string     `json:"fingerprint" gorm:"size:128;index"`
-	Summary     string     `json:"summary" gorm:"type:text"`
-	OwnerID     *uint      `json:"owner_id" gorm:"index"`
-	AckedAt     *time.Time `json:"acked_at"`
-	ResolvedAt  *time.Time `json:"resolved_at"`
-	FirstSeenAt time.Time  `json:"first_seen_at"`
-	LastSeenAt  time.Time  `json:"last_seen_at"`
-	AIStatus    string     `json:"ai_status" gorm:"size:20"`
-	AIReport    string     `json:"ai_report" gorm:"type:text"`
-	AIError     string     `json:"ai_error" gorm:"type:text"`
-	AITokens    int        `json:"ai_tokens"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	ID              uint       `json:"id" gorm:"primaryKey"`
+	ClusterID       uint       `json:"cluster_id" gorm:"index"`
+	Title           string     `json:"title" gorm:"size:256"`
+	Severity        string     `json:"severity" gorm:"size:20;index"`
+	Status          string     `json:"status" gorm:"size:20;index"` // open, acknowledged, resolved, suppressed
+	Fingerprint     string     `json:"fingerprint" gorm:"size:128;index"`
+	Summary         string     `json:"summary" gorm:"type:text"`
+	OwnerID         *uint      `json:"owner_id" gorm:"index"`
+	AssignedAt      *time.Time `json:"assigned_at"`
+	AckedAt         *time.Time `json:"acked_at"`
+	ResolvedAt      *time.Time `json:"resolved_at"`
+	FirstSeenAt     time.Time  `json:"first_seen_at"`
+	LastSeenAt      time.Time  `json:"last_seen_at"`
+	AIStatus        string     `json:"ai_status" gorm:"size:20"`
+	AIReport        string     `json:"ai_report" gorm:"type:text"`
+	AIError         string     `json:"ai_error" gorm:"type:text"`
+	AITokens        int        `json:"ai_tokens"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	AlertCount      int        `json:"alert_count" gorm:"default:0"`
+	SuppressedCount int        `json:"suppressed_count" gorm:"default:0"`
+	EscalationLevel int        `json:"escalation_level" gorm:"default:0"`
+	LastEscalatedAt *time.Time `json:"last_escalated_at"`
+	MTTASeconds     int64      `json:"mtta_seconds" gorm:"default:0"`
+	MTTRSeconds     int64      `json:"mttr_seconds" gorm:"default:0"`
+	CorrelationKey  string     `json:"correlation_key" gorm:"size:256;index"`
+	RootCause       string     `json:"root_cause" gorm:"type:text"`
 }
 
 func (Incident) TableName() string { return "incidents" }
@@ -174,6 +184,35 @@ type IncidentAlert struct {
 }
 
 func (IncidentAlert) TableName() string { return "incident_alerts" }
+
+// IncidentTimeline is the auditable operational history for assignment,
+// acknowledgement, escalation, suppression and automated actions.
+type IncidentTimeline struct {
+	ID         uint      `json:"id" gorm:"primaryKey"`
+	IncidentID uint      `json:"incident_id" gorm:"index"`
+	EventType  string    `json:"event_type" gorm:"size:32;index"`
+	ActorID    uint      `json:"actor_id" gorm:"index"`
+	Details    string    `json:"details" gorm:"type:text"`
+	CreatedAt  time.Time `json:"created_at" gorm:"index"`
+}
+
+func (IncidentTimeline) TableName() string { return "incident_timelines" }
+
+// AlertEscalationPolicy controls automatic or manual escalation of incidents.
+type AlertEscalationPolicy struct {
+	ID           uint      `json:"id" gorm:"primaryKey"`
+	Name         string    `json:"name" gorm:"size:128;not null"`
+	Severity     string    `json:"severity" gorm:"size:20;index"`
+	DelaySeconds int       `json:"delay_seconds"`
+	Channels     string    `json:"channels" gorm:"type:text"`
+	MaxLevel     int       `json:"max_level"`
+	Enabled      bool      `json:"enabled" gorm:"default:true"`
+	CreatedBy    uint      `json:"created_by" gorm:"index"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+func (AlertEscalationPolicy) TableName() string { return "alert_escalation_policies" }
 
 // AlertSilence and AlertMaintenanceWindow share matcher semantics but have
 // separate lifecycles so planned maintenance is auditable.

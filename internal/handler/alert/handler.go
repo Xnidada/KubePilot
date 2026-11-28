@@ -86,6 +86,12 @@ func (h *Handler) CreateAlertRule(c *gin.Context) {
 		response.BadRequest(c, "invalid request: "+err.Error())
 		return
 	}
+	if defaultMetricSource(req.MetricSource) == "prometheus" && strings.TrimSpace(req.Query) == "" {
+		var definition model.MetricDefinition
+		if err := h.db.Where("key = ? AND source = ? AND enabled = ?", req.Metric, "prometheus", true).First(&definition).Error; err == nil {
+			req.Query = definition.Query
+		}
+	}
 	if err := validateAlertRuleFields(req.MetricSource, req.Query, req.Condition, req.Duration, req.Severity, req.NoDataState); err != nil {
 		response.BadRequest(c, err.Error())
 		return
@@ -186,6 +192,12 @@ func (h *Handler) UpdateAlertRule(c *gin.Context) {
 	}
 	if req.Query != nil {
 		queryValue = *req.Query
+	}
+	if metricSource == "prometheus" && strings.TrimSpace(queryValue) == "" {
+		var definition model.MetricDefinition
+		if err := h.db.Where("key = ? AND source = ? AND enabled = ?", rule.Metric, "prometheus", true).First(&definition).Error; err == nil {
+			queryValue = definition.Query
+		}
 	}
 	condition, duration, severity, noData := rule.Condition, rule.Duration, rule.Severity, rule.NoDataState
 	if req.Condition != "" {
@@ -561,6 +573,12 @@ func (h *Handler) ReceiveAlertmanager(c *gin.Context) {
 		if resource == "" {
 			resource = a.Labels["job"]
 		}
+		var clusterID uint
+		if rawCluster := a.Labels["cluster_id"]; rawCluster != "" {
+			if parsed, parseErr := strconv.ParseUint(rawCluster, 10, 32); parseErr == nil {
+				clusterID = uint(parsed)
+			}
+		}
 
 		message := a.Annotations["summary"]
 		if message == "" {
@@ -575,16 +593,20 @@ func (h *Handler) ReceiveAlertmanager(c *gin.Context) {
 			triggeredAt = now
 		}
 
+		labelsJSON, _ := json.Marshal(a.Labels)
 		history := &model.AlertHistory{
-			RuleID:      0,
-			Namespace:   namespace,
-			Resource:    resource,
-			Message:     message,
-			Status:      status,
-			Severity:    normalizedSeverity(a.Labels["severity"]),
-			Fingerprint: externalAlertFingerprint(a.Labels),
-			State:       map[string]string{"resolved": "closed"}[status],
-			TriggeredAt: triggeredAt,
+			RuleID:         0,
+			ClusterID:      clusterID,
+			Namespace:      namespace,
+			Resource:       resource,
+			Message:        message,
+			Status:         status,
+			Severity:       normalizedSeverity(a.Labels["severity"]),
+			Labels:         string(labelsJSON),
+			CorrelationKey: alertService.CorrelationKey(clusterID, namespace, string(labelsJSON), alertName),
+			Fingerprint:    externalAlertFingerprint(a.Labels),
+			State:          map[string]string{"resolved": "closed"}[status],
+			TriggeredAt:    triggeredAt,
 		}
 		if history.State == "" {
 			history.State = "open"
@@ -600,6 +622,9 @@ func (h *Handler) ReceiveAlertmanager(c *gin.Context) {
 		}
 		_ = linkExternalIncident(h.db, history)
 		created++
+		if status == "firing" && alertService.SuppressStormHistory(h.db, history, 5*time.Minute, 10) {
+			continue
+		}
 
 		title := "[KubePilot] " + alertName
 		_ = h.notifier.Notify(c.Request.Context(), channelIDs, title, message, status, history)

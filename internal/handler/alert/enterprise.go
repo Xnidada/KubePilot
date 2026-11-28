@@ -150,7 +150,9 @@ func (h *EnterpriseHandler) GetIncident(c *gin.Context) {
 	}
 	var links []model.IncidentAlert
 	_ = h.db.Where("incident_id = ?", id).Find(&links).Error
-	response.Success(c, gin.H{"incident": incident, "alerts": links})
+	var timeline []model.IncidentTimeline
+	_ = h.db.Where("incident_id = ?", id).Order("created_at ASC").Find(&timeline).Error
+	response.Success(c, gin.H{"incident": incident, "alerts": links, "timeline": timeline})
 }
 
 func (h *EnterpriseHandler) ListSimilarIncidents(c *gin.Context) {
@@ -174,6 +176,60 @@ func (h *EnterpriseHandler) ListSimilarIncidents(c *gin.Context) {
 		return
 	}
 	response.Success(c, rows)
+}
+
+// AnalyzeIncidentCorrelation returns deterministic evidence links that are
+// safe to feed to an AI root-cause prompt. It never claims a causal result
+// without shared labels, time proximity or an existing correlation key.
+func (h *EnterpriseHandler) AnalyzeIncidentCorrelation(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.BadRequest(c, "invalid incident id")
+		return
+	}
+	var source model.Incident
+	if err := h.db.First(&source, id).Error; err != nil {
+		response.NotFound(c, "incident not found")
+		return
+	}
+	query := h.db.Where("id <> ? AND cluster_id = ?", source.ID, source.ClusterID).Order("last_seen_at DESC").Limit(20)
+	if strings.TrimSpace(source.CorrelationKey) != "" {
+		query = query.Where("correlation_key = ?", source.CorrelationKey)
+	} else {
+		query = query.Where("severity = ? AND last_seen_at BETWEEN ? AND ?", source.Severity, source.FirstSeenAt.Add(-15*time.Minute), source.LastSeenAt.Add(15*time.Minute))
+	}
+	var related []model.Incident
+	if err := query.Find(&related).Error; err != nil {
+		response.InternalError(c, err.Error())
+		return
+	}
+	shared := map[string]int{}
+	var sourceLinks []model.IncidentAlert
+	_ = h.db.Where("incident_id = ?", source.ID).Find(&sourceLinks).Error
+	for _, link := range sourceLinks {
+		var history model.AlertHistory
+		if h.db.First(&history, link.HistoryID).Error != nil {
+			continue
+		}
+		var labels map[string]string
+		if json.Unmarshal([]byte(history.Labels), &labels) == nil {
+			for _, key := range []string{"service", "workload", "app", "component", "team", "namespace"} {
+				if labels[key] != "" {
+					shared[key+"="+labels[key]]++
+				}
+			}
+		}
+	}
+	candidates := make([]string, 0, 3)
+	for dimension, count := range shared {
+		if count > 0 {
+			candidates = append(candidates, dimension)
+		}
+		if len(candidates) >= 3 {
+			break
+		}
+	}
+	response.Success(c, gin.H{"incident_id": source.ID, "correlated_incidents": related, "shared_dimensions": shared, "root_cause_candidates": candidates})
 }
 
 func (h *EnterpriseHandler) ListActions(c *gin.Context) {
@@ -259,8 +315,14 @@ func (h *EnterpriseHandler) AcknowledgeIncident(c *gin.Context) {
 	}
 	uid := c.GetUint("user_id")
 	now := time.Now()
-	updates := map[string]any{"status": "acknowledged", "owner_id": uid, "acked_at": now}
-	result := h.db.Model(&model.Incident{}).Where("id = ? AND status IN ?", id, []string{"open", "firing"}).Updates(updates)
+	var incident model.Incident
+	if err := h.db.Where("id = ? AND status IN ?", id, []string{"open", "firing"}).First(&incident).Error; err != nil {
+		response.Error(c, http.StatusConflict, "incident is already closed or acknowledged")
+		return
+	}
+	mtta := int64(now.Sub(incident.FirstSeenAt).Seconds())
+	updates := map[string]any{"status": "acknowledged", "owner_id": uid, "assigned_at": now, "acked_at": now, "mtta_seconds": mtta}
+	result := h.db.Model(&incident).Updates(updates)
 	if result.Error != nil {
 		response.InternalError(c, result.Error.Error())
 		return
@@ -269,7 +331,91 @@ func (h *EnterpriseHandler) AcknowledgeIncident(c *gin.Context) {
 		response.Error(c, http.StatusConflict, "incident is already closed or acknowledged")
 		return
 	}
+	_ = h.db.Create(&model.IncidentTimeline{IncidentID: incident.ID, EventType: "acknowledged", ActorID: uid, Details: fmt.Sprintf("mtta_seconds=%d", mtta), CreatedAt: now}).Error
 	response.Success(c, gin.H{"id": id, "status": "acknowledged", "acked_at": now})
+}
+
+func (h *EnterpriseHandler) ListIncidentTimeline(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.BadRequest(c, "invalid incident id")
+		return
+	}
+	var rows []model.IncidentTimeline
+	if err := h.db.Where("incident_id = ?", id).Order("created_at ASC").Find(&rows).Error; err != nil {
+		response.InternalError(c, err.Error())
+		return
+	}
+	response.Success(c, rows)
+}
+
+func (h *EnterpriseHandler) AssignIncident(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.BadRequest(c, "invalid incident id")
+		return
+	}
+	var req struct {
+		OwnerID *uint `json:"owner_id"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "invalid assignment: "+err.Error())
+		return
+	}
+	if req.OwnerID != nil && *req.OwnerID != 0 {
+		var user model.User
+		if err := h.db.Select("id").First(&user, *req.OwnerID).Error; err != nil {
+			response.BadRequest(c, "owner user not found")
+			return
+		}
+	}
+	now := time.Now()
+	updates := map[string]any{"owner_id": req.OwnerID, "assigned_at": now}
+	if req.OwnerID == nil || *req.OwnerID == 0 {
+		updates["assigned_at"] = nil
+	}
+	result := h.db.Model(&model.Incident{}).Where("id = ?", id).Updates(updates)
+	if result.Error != nil {
+		response.InternalError(c, result.Error.Error())
+		return
+	}
+	if result.RowsAffected == 0 {
+		response.NotFound(c, "incident not found")
+		return
+	}
+	details, _ := json.Marshal(map[string]any{"owner_id": req.OwnerID})
+	_ = h.db.Create(&model.IncidentTimeline{IncidentID: uint(id), EventType: "assigned", ActorID: c.GetUint("user_id"), Details: string(details), CreatedAt: now}).Error
+	response.Success(c, gin.H{"id": id, "owner_id": req.OwnerID})
+}
+
+func (h *EnterpriseHandler) EscalateIncident(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.BadRequest(c, "invalid incident id")
+		return
+	}
+	var req struct {
+		Level  int    `json:"level"`
+		Reason string `json:"reason"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	var incident model.Incident
+	if err := h.db.First(&incident, id).Error; err != nil {
+		response.NotFound(c, "incident not found")
+		return
+	}
+	level := req.Level
+	if level <= incident.EscalationLevel {
+		level = incident.EscalationLevel + 1
+	}
+	now := time.Now()
+	if err := h.db.Model(&incident).Updates(map[string]any{"escalation_level": level, "last_escalated_at": now}).Error; err != nil {
+		response.InternalError(c, err.Error())
+		return
+	}
+	details, _ := json.Marshal(map[string]any{"level": level, "reason": req.Reason})
+	_ = h.db.Create(&model.IncidentTimeline{IncidentID: incident.ID, EventType: "escalated", ActorID: c.GetUint("user_id"), Details: string(details), CreatedAt: now}).Error
+	response.Success(c, gin.H{"id": incident.ID, "escalation_level": level, "escalated_at": now})
 }
 
 func (h *EnterpriseHandler) CreateSilence(c *gin.Context) {
@@ -366,6 +512,193 @@ func (h *EnterpriseHandler) DeleteMaintenanceWindow(c *gin.Context) {
 	response.Success(c, gin.H{"deleted": 1})
 }
 
+func (h *EnterpriseHandler) ListEscalationPolicies(c *gin.Context) {
+	var rows []model.AlertEscalationPolicy
+	if err := h.db.Order("id ASC").Find(&rows).Error; err != nil {
+		response.InternalError(c, err.Error())
+		return
+	}
+	response.Success(c, rows)
+}
+
+func (h *EnterpriseHandler) CreateEscalationPolicy(c *gin.Context) {
+	var req struct {
+		Name         string `json:"name" binding:"required"`
+		Severity     string `json:"severity"`
+		DelaySeconds int    `json:"delay_seconds" binding:"required,min=1"`
+		Channels     []uint `json:"channels"`
+		MaxLevel     int    `json:"max_level"`
+		Enabled      *bool  `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "invalid escalation policy: "+err.Error())
+		return
+	}
+	if req.Severity != "" {
+		req.Severity = normalizedSeverity(req.Severity)
+	}
+	if req.MaxLevel <= 0 {
+		req.MaxLevel = 3
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	raw, _ := json.Marshal(req.Channels)
+	policy := model.AlertEscalationPolicy{Name: req.Name, Severity: req.Severity, DelaySeconds: req.DelaySeconds, Channels: string(raw), MaxLevel: req.MaxLevel, Enabled: enabled, CreatedBy: c.GetUint("user_id")}
+	if err := h.db.Create(&policy).Error; err != nil {
+		response.InternalError(c, err.Error())
+		return
+	}
+	if req.Enabled != nil && !enabled {
+		_ = h.db.Model(&policy).Update("enabled", false).Error
+		policy.Enabled = false
+	}
+	response.Created(c, policy)
+}
+
+func (h *EnterpriseHandler) UpdateEscalationPolicy(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.BadRequest(c, "invalid policy id")
+		return
+	}
+	var req struct {
+		Name         *string `json:"name"`
+		Severity     *string `json:"severity"`
+		DelaySeconds *int    `json:"delay_seconds"`
+		Channels     []uint  `json:"channels"`
+		MaxLevel     *int    `json:"max_level"`
+		Enabled      *bool   `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "invalid escalation policy: "+err.Error())
+		return
+	}
+	updates := map[string]any{}
+	if req.Name != nil {
+		updates["name"] = strings.TrimSpace(*req.Name)
+	}
+	if req.Severity != nil {
+		updates["severity"] = normalizedSeverity(*req.Severity)
+	}
+	if req.DelaySeconds != nil {
+		if *req.DelaySeconds < 1 {
+			response.BadRequest(c, "delay_seconds must be positive")
+			return
+		}
+		updates["delay_seconds"] = *req.DelaySeconds
+	}
+	if req.Channels != nil {
+		raw, _ := json.Marshal(req.Channels)
+		updates["channels"] = string(raw)
+	}
+	if req.MaxLevel != nil {
+		if *req.MaxLevel < 1 {
+			response.BadRequest(c, "max_level must be positive")
+			return
+		}
+		updates["max_level"] = *req.MaxLevel
+	}
+	if req.Enabled != nil {
+		updates["enabled"] = *req.Enabled
+	}
+	if len(updates) == 0 {
+		response.BadRequest(c, "no fields to update")
+		return
+	}
+	result := h.db.Model(&model.AlertEscalationPolicy{}).Where("id = ?", id).Updates(updates)
+	if result.Error != nil {
+		response.InternalError(c, result.Error.Error())
+		return
+	}
+	if result.RowsAffected == 0 {
+		response.NotFound(c, "escalation policy not found")
+		return
+	}
+	var policy model.AlertEscalationPolicy
+	_ = h.db.First(&policy, id).Error
+	response.Success(c, policy)
+}
+
+func (h *EnterpriseHandler) DeleteEscalationPolicy(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.BadRequest(c, "invalid policy id")
+		return
+	}
+	result := h.db.Delete(&model.AlertEscalationPolicy{}, id)
+	if result.Error != nil {
+		response.InternalError(c, result.Error.Error())
+		return
+	}
+	if result.RowsAffected == 0 {
+		response.NotFound(c, "escalation policy not found")
+		return
+	}
+	response.Success(c, gin.H{"deleted": 1})
+}
+
+func (h *EnterpriseHandler) Analytics(c *gin.Context) {
+	hours, _ := strconv.Atoi(c.DefaultQuery("hours", "24"))
+	if hours < 1 {
+		hours = 24
+	}
+	if hours > 720 {
+		hours = 720
+	}
+	since := time.Now().Add(-time.Duration(hours) * time.Hour)
+	var total, firing, resolved, suppressed int64
+	h.db.Model(&model.AlertHistory{}).Where("triggered_at >= ?", since).Count(&total)
+	h.db.Model(&model.AlertHistory{}).Where("triggered_at >= ? AND status = ?", since, "firing").Count(&firing)
+	h.db.Model(&model.AlertHistory{}).Where("triggered_at >= ? AND status = ?", since, "resolved").Count(&resolved)
+	h.db.Model(&model.AlertHistory{}).Where("triggered_at >= ? AND state = ?", since, "suppressed").Count(&suppressed)
+	var incidentRows []model.Incident
+	_ = h.db.Where("first_seen_at >= ?", since).Find(&incidentRows).Error
+	var mtta, mttr float64
+	var acked, recovered int
+	for _, incident := range incidentRows {
+		if incident.MTTASeconds > 0 {
+			mtta += float64(incident.MTTASeconds)
+			acked++
+		}
+		if incident.MTTRSeconds > 0 {
+			mttr += float64(incident.MTTRSeconds)
+			recovered++
+		}
+	}
+	noiseRate := float64(0)
+	if total > 0 {
+		noiseRate = float64(suppressed) / float64(total)
+	}
+	var quality []gin.H
+	var rules []model.AlertRule
+	_ = h.db.Find(&rules).Error
+	for _, rule := range rules {
+		var ruleTotal, ruleFiring, ruleResolved, deliveryFailed int64
+		h.db.Model(&model.AlertHistory{}).Where("rule_id = ? AND triggered_at >= ?", rule.ID, since).Count(&ruleTotal)
+		h.db.Model(&model.AlertHistory{}).Where("rule_id = ? AND triggered_at >= ? AND status = ?", rule.ID, since, "firing").Count(&ruleFiring)
+		h.db.Model(&model.AlertHistory{}).Where("rule_id = ? AND triggered_at >= ? AND status = ?", rule.ID, since, "resolved").Count(&ruleResolved)
+		h.db.Model(&model.NotificationDelivery{}).Joins("JOIN alert_history ON alert_history.id = notification_deliveries.history_id").Where("alert_history.rule_id = ? AND notification_deliveries.created_at >= ? AND notification_deliveries.status = ?", rule.ID, since, "failed").Count(&deliveryFailed)
+		var ruleSuppressed int64
+		h.db.Model(&model.AlertHistory{}).Where("rule_id = ? AND triggered_at >= ? AND state = ?", rule.ID, since, "suppressed").Count(&ruleSuppressed)
+		ruleNoise := float64(0)
+		if ruleTotal > 0 {
+			ruleNoise = float64(ruleSuppressed) / float64(ruleTotal)
+		}
+		if ruleTotal > 0 {
+			quality = append(quality, gin.H{"rule_id": rule.ID, "name": rule.Name, "total": ruleTotal, "firing": ruleFiring, "resolved": ruleResolved, "delivery_failed": deliveryFailed, "suppressed": ruleSuppressed, "noise_rate": ruleNoise})
+		}
+	}
+	if acked > 0 {
+		mtta /= float64(acked)
+	}
+	if recovered > 0 {
+		mttr /= float64(recovered)
+	}
+	response.Success(c, gin.H{"window_hours": hours, "total_alerts": total, "firing_alerts": firing, "resolved_alerts": resolved, "suppressed_alerts": suppressed, "noise_rate": noiseRate, "mtta_seconds": mtta, "mttr_seconds": mttr, "rule_quality": quality})
+}
+
 func (h *EnterpriseHandler) Overview(c *gin.Context) {
 	var active, critical, acknowledged, resolved int64
 	h.db.Model(&model.Incident{}).Where("status IN ?", []string{"open", "firing"}).Count(&active)
@@ -421,18 +754,45 @@ func (h *EnterpriseHandler) generateIncidentAIReport(id uint) {
 	if len(ids) > 0 {
 		_ = h.db.WithContext(ctx).Where("id IN ?", ids).Find(&histories).Error
 	}
-	payload, _ := json.Marshal(map[string]any{"incident": incident, "alerts": histories})
+	var inspections []model.InspectionReport
+	_ = h.db.WithContext(ctx).Where("cluster_id = ? AND status = ?", incident.ClusterID, "completed").Order("created_at DESC").Limit(5).Find(&inspections).Error
+	var timeline []model.IncidentTimeline
+	_ = h.db.WithContext(ctx).Where("incident_id = ?", incident.ID).Order("created_at ASC").Limit(100).Find(&timeline).Error
+	payload, _ := json.Marshal(map[string]any{"incident": incident, "alerts": histories, "timeline": timeline, "inspection_reports": inspections})
 	client, err := llm.NewClient(&llm.LLMConfig{Provider: llm.LLMProvider(config.Provider), APIKey: apiKey, BaseURL: config.BaseURL, Model: config.Model, Temperature: 0.2, MaxTokens: config.MaxTokens, Timeout: config.Timeout})
 	if err != nil {
 		h.db.Model(&incident).Updates(map[string]any{"ai_status": "failed", "ai_error": err.Error()})
 		return
 	}
-	resp, err := client.Chat(ctx, &llm.ChatRequest{Messages: []llm.Message{{Role: "system", Content: "你是企业级 Kubernetes 事件分析器。只能依据告警和事件证据，输出中文 Markdown，必须包含影响范围、根因候选、证据、处置步骤、未知项，不得编造集群状态。"}, {Role: "user", Content: "请分析以下 Incident：\n" + string(payload)}}})
+	resp, err := client.Chat(ctx, &llm.ChatRequest{Messages: []llm.Message{{Role: "system", Content: "你是企业级 Kubernetes 事件分析器。只能依据告警、事件时间线和巡检报告证据，输出中文 Markdown，必须包含影响范围、告警关联、根因候选（标注置信度）、证据、处置步骤、未知项，不得编造集群状态。每个结论必须引用 alert 或 inspection_report 证据。"}, {Role: "user", Content: "请分析以下 Incident，并将相关巡检结果与告警关联起来：\n" + string(payload)}}})
 	if err != nil {
 		h.db.Model(&incident).Updates(map[string]any{"ai_status": "failed", "ai_error": err.Error()})
 		return
 	}
-	h.db.Model(&incident).Updates(map[string]any{"ai_status": "completed", "ai_report": resp.Content, "ai_tokens": resp.Usage.TotalTokens, "ai_error": ""})
+	rootCause := extractMarkdownSection(resp.Content, "根因")
+	h.db.Model(&incident).Updates(map[string]any{"ai_status": "completed", "ai_report": resp.Content, "root_cause": rootCause, "ai_tokens": resp.Usage.TotalTokens, "ai_error": ""})
+}
+
+func extractMarkdownSection(content, heading string) string {
+	lines := strings.Split(strings.TrimSpace(content), "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.Contains(strings.TrimSpace(line), heading) && strings.HasPrefix(strings.TrimSpace(line), "#") {
+			start = i + 1
+			break
+		}
+	}
+	if start < 0 {
+		return ""
+	}
+	end := len(lines)
+	for i := start; i < len(lines); i++ {
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), "## ") {
+			end = i
+			break
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines[start:end], "\n"))
 }
 
 func (h *EnterpriseHandler) incidentFingerprint(clusterID uint, labels map[string]string) string {
@@ -460,23 +820,37 @@ func externalAlertFingerprint(labels map[string]string) string {
 
 func linkExternalIncident(db *gorm.DB, history *model.AlertHistory) error {
 	var incident model.Incident
-	result := db.Where("fingerprint = ? AND status IN ?", history.Fingerprint, []string{"open", "firing", "acknowledged"}).First(&incident)
+	active := db.Where("status IN ?", []string{"open", "firing", "acknowledged"})
+	if strings.TrimSpace(history.CorrelationKey) != "" {
+		active = active.Where("correlation_key = ? OR fingerprint = ?", history.CorrelationKey, history.Fingerprint)
+	} else {
+		active = active.Where("fingerprint = ?", history.Fingerprint)
+	}
+	result := active.First(&incident)
 	now := time.Now()
 	if history.Status == "resolved" {
 		if result.Error == nil {
-			return db.Model(&incident).Updates(map[string]any{"status": "resolved", "resolved_at": now, "last_seen_at": now}).Error
+			var activeAlerts int64
+			_ = db.Model(&model.AlertHistory{}).Where("incident_id = ? AND status = ? AND state IN ?", incident.ID, "firing", []string{"open", "acknowledged"}).Count(&activeAlerts).Error
+			history.IncidentID = &incident.ID
+			_ = db.Model(history).Update("incident_id", incident.ID).Error
+			_ = db.Where("incident_id = ? AND history_id = ?", incident.ID, history.ID).FirstOrCreate(&model.IncidentAlert{IncidentID: incident.ID, HistoryID: history.ID}).Error
+			if activeAlerts > 0 {
+				return db.Model(&incident).Updates(map[string]any{"last_seen_at": now}).Error
+			}
+			return db.Model(&incident).Updates(map[string]any{"status": "resolved", "resolved_at": now, "last_seen_at": now, "mttr_seconds": int64(now.Sub(incident.FirstSeenAt).Seconds())}).Error
 		}
 		return nil
 	}
 	if result.Error == gorm.ErrRecordNotFound {
-		incident = model.Incident{Title: history.Message, Severity: history.Severity, Status: "open", Fingerprint: history.Fingerprint, Summary: history.Message, FirstSeenAt: now, LastSeenAt: now}
+		incident = model.Incident{ClusterID: history.ClusterID, Title: history.Message, Severity: history.Severity, Status: "open", Fingerprint: history.Fingerprint, CorrelationKey: history.CorrelationKey, Summary: history.Message, FirstSeenAt: now, LastSeenAt: now, AlertCount: 1}
 		if err := db.Create(&incident).Error; err != nil {
 			return err
 		}
 	} else if result.Error != nil {
 		return result.Error
 	} else {
-		_ = db.Model(&incident).Updates(map[string]any{"last_seen_at": now}).Error
+		_ = db.Model(&incident).Updates(map[string]any{"last_seen_at": now, "alert_count": gorm.Expr("alert_count + ?", 1)}).Error
 	}
 	history.IncidentID = &incident.ID
 	_ = db.Model(history).Update("incident_id", incident.ID).Error
