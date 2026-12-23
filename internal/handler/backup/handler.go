@@ -47,7 +47,7 @@ func (h *Handler) ListBackupSchedules(c *gin.Context) {
 		response.InternalError(c, "获取备份计划失败")
 		return
 	}
-	response.Success(c, schedules)
+	c.JSON(200, gin.H{"code": 0, "message": "success", "data": schedules, "timezone": time.Now().Format("MST -07:00")})
 }
 
 // CreateBackupSchedule 创建备份计划

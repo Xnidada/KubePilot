@@ -157,3 +157,17 @@ test('model draft cannot change target, attach credentials or adopt an old volum
     assert.throws(() => logic.readDraft(JSON.stringify({ ...input, ...bad })))
   }
 })
+test('registry transport failure explains why changing credentials will not fix it', () => {
+  const issue = logic.podIssue({ name: 'shop-1', status: 'ImagePullBackOff', reason: 'RegistryProxy' })
+  assert.match(issue.title, /代理/)
+  assert.match(issue.evidence, /ImagePullBackOff/)
+  assert.doesNotMatch(issue.next, /凭据/)
+})
+test('HTTP checks are described in context on the network tab', () => {
+  const app = {
+    ...example,
+    services: [{ ports: [{ external: 'site.example:80', port: 80, target: '80', protocol: 'TCP' }] }],
+  }
+  assert.doesNotMatch(logic.reachHint(app, true), /请到/)
+  assert.match(logic.reachHint(app), /网络与域名/)
+})

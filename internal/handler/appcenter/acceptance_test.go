@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/kubepilot/kubepilot/internal/k8s"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -25,7 +26,8 @@ import (
 
 // Opt-in integration check for a disposable namespace only. Kubernetes resources
 // must be absent initially. Do not fall back to another namespace or context.
-func TestApplicationLifecycleOnCluster(t *testing.T) {
+func acceptanceCluster(t *testing.T) (context.Context, kubernetes.Interface, string, net.IP) {
+	t.Helper()
 	ns := os.Getenv("KUBEPILOT_TEST_NAMESPACE")
 	uid := os.Getenv("KUBEPILOT_TEST_NAMESPACE_UID")
 	ip := net.ParseIP(os.Getenv("KUBEPILOT_TEST_NODE_IP"))
@@ -44,13 +46,18 @@ func TestApplicationLifecycleOnCluster(t *testing.T) {
 		t.Fatal("construct cluster client")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 	space, err := k.CoreV1().Namespaces().Get(ctx, ns, meta.GetOptions{})
 	if err != nil || string(space.UID) != uid || space.Labels["kubepilot.io/purpose"] != "acceptance" {
 		t.Fatal("test namespace not verified")
 	}
+	return ctx, k, ns, ip
+}
+
+func TestApplicationLifecycleOnCluster(t *testing.T) {
+	ctx, k, ns, ip := acceptanceCluster(t)
 	name := "kp-lifecycle-" + time.Now().UTC().Format("150405")
-	if _, err = k.AppsV1().Deployments(ns).Get(ctx, name, meta.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := k.AppsV1().Deployments(ns).Get(ctx, name, meta.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatal("requires a fresh application name")
 	}
 	r := &request{client: k, ns: ns, name: name, catalog: true, ctx: ctx, allowed: func(_, _, namespace string) bool { return namespace == ns || namespace == "*" }}
@@ -64,7 +71,7 @@ func TestApplicationLifecycleOnCluster(t *testing.T) {
 	if w := call(r.preview, in); w.Code != 200 {
 		t.Fatal(w.Body)
 	}
-	if _, err = k.CoreV1().PersistentVolumeClaims(ns).Get(ctx, name+"-data", meta.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := k.CoreV1().PersistentVolumeClaims(ns).Get(ctx, name+"-data", meta.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatal("preview persisted a volume")
 	}
 	if w := call(r.deploy, in); w.Code != 201 {
@@ -152,8 +159,101 @@ func TestApplicationLifecycleOnCluster(t *testing.T) {
 	if w := call(r.remove, gin.H{"uid": v.UID, "generation": v.Generation, "confirm": ns + "/" + name, "related": []string{fmt.Sprintf("services/%s/%s", name, svc.UID)}}); w.Code != 200 || strings.Contains(w.Body.String(), "partial") {
 		t.Fatal(w.Body)
 	}
-	if _, err = k.CoreV1().PersistentVolumeClaims(ns).Get(ctx, name+"-data", meta.GetOptions{}); err != nil {
+	if _, err := k.CoreV1().PersistentVolumeClaims(ns).Get(ctx, name+"-data", meta.GetOptions{}); err != nil {
 		t.Fatal("uninstall must keep PVC")
 	}
 	t.Log("uninstall accepted; retained claim verified")
+}
+
+// Preview all default templates against real admission. Optionally start a
+// selected subset, one at a time, with explicitly supplied test image tags.
+// Temporary credentials are generated per test and never written to logs.
+func TestCatalogOnCluster(t *testing.T) {
+	if os.Getenv("KUBEPILOT_TEST_CATALOG") == "" {
+		t.Skip("requires explicit opt-in to template checks")
+	}
+	var images map[string]string
+	if err := json.Unmarshal([]byte(os.Getenv("KUBEPILOT_TEST_CATALOG")), &images); err != nil {
+		t.Fatal("expected template IDs mapped to test images, or {} for admission only")
+	}
+	for id := range images {
+		if catalogEntry(id) == nil {
+			t.Fatalf("unknown template %s", id)
+		}
+	}
+	for _, item := range Catalog {
+		if !t.Run(item.ID, func(t *testing.T) {
+			ctx, k, ns, _ := acceptanceCluster(t)
+			in := sample()
+			in.Name = "kp-template-" + item.ID + "-" + time.Now().UTC().Format("150405")
+			in.Image, in.Template, in.Port, in.Access = item.Image, item.ID, item.Port, "internal"
+			in.Resources = capacity{CPU: 500, Memory: item.Memory}
+			if item.Mount != "" {
+				in.Storage = &storage{Size: 1, Mount: item.Mount}
+			}
+			for _, field := range item.Inputs {
+				v := field.Value
+				if field.Secret {
+					v = uuid.NewString()
+				}
+				in.Env = append(in.Env, envInput{Name: field.Name, Value: v, Secret: field.Secret})
+			}
+			r := &request{client: k, ns: ns, name: in.Name, catalog: true, ctx: ctx, allowed: func(_, _, target string) bool { return target == ns || target == "*" }}
+			if w := call(r.preview, in); w.Code != 200 {
+				t.Fatalf("template admission failed: %s", w.Body)
+			}
+			t.Log("preflight accepted", item.Image)
+			image, run := images[item.ID]
+			if !run {
+				return
+			}
+			if image != "" {
+				in.Image = image
+			}
+			w := call(r.deploy, in)
+			if w.Code != 201 {
+				t.Fatalf("install failed: %s", w.Body)
+			}
+			var result struct{ Data struct{ UID string } }
+			if json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Data.UID == "" {
+				t.Fatal("invalid install response")
+			}
+			deployments := k.AppsV1().Deployments(ns)
+			deadline := time.Now().Add(130 * time.Second)
+			for {
+				d, err := deployments.Get(ctx, in.Name, meta.GetOptions{})
+				if err != nil || string(d.UID) != result.Data.UID {
+					t.Fatal("unexpected deployment identity")
+				}
+				if k8s.DeploymentState(d) == "Active" {
+					svc, err := k.CoreV1().Services(ns).Get(ctx, in.Name, meta.GetOptions{})
+					if err != nil || !managedService(d, svc) || svc.Spec.Type != "ClusterIP" {
+						t.Fatal("expected owned internal service")
+					}
+					pods, _, err := r.ownedPods(d)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ready, err := r.readyBackends(svc, pods)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(ready) == 1 {
+						t.Log("ready via internal service", in.Image)
+						w = call(r.remove, gin.H{"uid": d.UID, "generation": d.Generation, "confirm": ns + "/" + in.Name, "related": []string{fmt.Sprintf("services/%s/%s", in.Name, svc.UID)}})
+						if w.Code != 200 || strings.Contains(w.Body.String(), "partial") {
+							t.Fatal("uninstall failed")
+						}
+						break
+					}
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("template %s did not become ready", in.Name)
+				}
+				time.Sleep(2 * time.Second)
+			}
+		}) {
+			return
+		}
+	}
 }

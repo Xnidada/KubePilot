@@ -257,7 +257,11 @@ function Panels(props: PanelProps) {
         <div>
           <Space wrap>
             <h2>{app.name}</h2>
-            <State status={app.status} />
+            <State
+              status={
+                app.status === 'Updating' && issues.some((v) => v.severity === 'error') ? 'Failed' : app.status
+              }
+            />
             <Tag>{app.managed ? app.template || '镜像部署' : '已有应用'}</Tag>
           </Space>
           <p>

@@ -174,6 +174,7 @@ func (r *request) instances(d *apps.Deployment, pods map[types.UID]*core.Pod, ow
 		}
 	}
 	items := []gin.H{}
+	remainingChecks := 3
 	for _, uid := range slices.Sorted(maps.Keys(pods)) {
 		p := pods[uid]
 		rev := owners[meta.GetControllerOf(p).UID]
@@ -197,7 +198,14 @@ func (r *request) instances(d *apps.Deployment, pods map[types.UID]*core.Pod, ow
 		for _, ct := range p.Spec.Containers {
 			containers = append(containers, ct.Name)
 		}
-		info := gin.H{"name": p.Name, "ready": ready, "total": len(p.Spec.Containers), "status": k8s.PodState(p), "reason": reason, "revision": rev, "restarts": restarts, "containers": containers}
+		state := k8s.PodState(p)
+		if remainingChecks > 0 && (state == "ImagePullBackOff" || state == "ErrImagePull") {
+			if detail := r.pullReason(p); detail != "" {
+				reason = detail
+			}
+			remainingChecks--
+		}
+		info := gin.H{"name": p.Name, "ready": ready, "total": len(p.Spec.Containers), "status": state, "reason": reason, "revision": rev, "restarts": restarts, "containers": containers}
 		if usage, ok := samples[p.Name]; ok {
 			cpu += usage.CPU
 			memory += usage.Memory

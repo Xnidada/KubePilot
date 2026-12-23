@@ -170,6 +170,7 @@ const Backup: React.FC = () => {
   const location = useLocation()
   const [clusters, setClusters] = useState<Cluster[]>([])
   const [backups, setBackups] = useState<BackupRecordItem[]>([])
+  const [timezone, setTimezone] = useState('服务端本地时区')
   const [schedules, setSchedules] = useState<BackupScheduleItem[]>([])
   const [restores, setRestores] = useState<RestoreRecordItem[]>([])
   const [loading, setLoading] = useState(false)
@@ -254,6 +255,7 @@ const Backup: React.FC = () => {
     try {
       const res = await listBackupSchedules()
       setSchedules(res.data || [])
+      if (res.timezone) setTimezone(res.timezone)
     } catch (e) {
       console.error(e)
     }
@@ -591,7 +593,7 @@ const Backup: React.FC = () => {
       render: (value) => value || '集群默认 Velero 存储',
     },
     {
-      title: '调度',
+      title: '调度（默认 ' + timezone + '）',
       dataIndex: 'schedule',
       key: 'schedule',
       render: (s) => (s ? <Tag>{s}</Tag> : <Tag>手动</Tag>),
@@ -1088,7 +1090,7 @@ const Backup: React.FC = () => {
             name="schedule"
             label="Cron 表达式"
             rules={editingSchedule ? [] : [{ required: true, message: '请输入 cron' }]}
-            extra="支持标准五段 cron 或 @every 1h / @daily；编辑时可留空表示清空调度"
+            extra={`未指定时区时按服务端时区 ${timezone} 执行。支持标准五段 cron、@every 1h 或 @daily。编辑时留空会清空调度。`}
           >
             <Input placeholder="0 2 * * *" allowClear={!!editingSchedule} />
           </Form.Item>

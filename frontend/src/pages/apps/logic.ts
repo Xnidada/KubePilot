@@ -34,6 +34,20 @@ export interface Finding {
   severity: 'error' | 'warning' | 'info'
 }
 const faults: Record<string, [string, string, string]> = {
+  RegistryProxy: [
+    '节点的镜像下载代理连接失败',
+    '联系集群管理员检查容器运行时代理和节点出网。代理恢复后等待自动重试，也可使用已验证的内部镜像。',
+    'logs',
+  ],
+  RegistryNetwork: [
+    '节点无法连接镜像仓库',
+    '请管理员核对节点 DNS、出网和仓库连通性，恢复后等待集群自动重试。',
+    'logs',
+  ],
+  RegistryTLS: ['镜像仓库 TLS 连接失败', '请管理员核对仓库证书、有效期和节点信任配置。', 'logs'],
+  RegistryImage: ['找不到镜像版本或匹配的平台', '核对镜像地址、版本标签以及节点架构。', 'update'],
+  RegistryAuth: ['镜像仓库拒绝访问', '核对仓库账号的拉取权限，必要时添加私有仓库凭据。', 'update'],
+  RegistryRateLimit: ['镜像拉取达到仓库限额', '等待限额恢复，或选择获授权的镜像仓库凭据。', 'update'],
   ImagePullBackOff: ['镜像下载失败', '检查镜像名称、版本和仓库凭据。修正镜像后重新发布。', 'update'],
   ErrImagePull: ['无法获取镜像', '核对仓库地址和访问权限，检查镜像版本是否存在。', 'update'],
   InvalidImageName: ['镜像名称无效', '请填写不含 https:// 的镜像地址和版本。', 'update'],
@@ -56,7 +70,7 @@ export function podIssue(p: Pick<PodInfo, 'name' | 'status' | 'reason'>): Findin
   if (!issue) return undefined
   return {
     title: issue[0],
-    evidence: `${p.name} · ${code}`,
+    evidence: `${p.name} · ${code.startsWith('Registry') ? p.status : code}`,
     next: issue[1],
     tab: issue[2],
     severity: ['Pending', 'NotReady'].includes(code) || p.status === 'Running' ? 'warning' : 'error',
@@ -180,12 +194,17 @@ export function website(port: Port) {
     ? 'https://' + port.external
     : 'http://' + port.external
 }
-export function reachHint(app: Details) {
-  if (app.domains?.length) return '请到“网络与域名”检测 DNS，并从实际用户网络验证网站。'
+export function reachHint(app: Details, onNetwork = false) {
+  if (app.domains?.length)
+    return onNetwork
+      ? '检测 DNS 后请从实际用户网络打开网站。'
+      : '请到“网络与域名”检测 DNS，并从实际用户网络验证网站。'
   const ports = app.services?.flatMap((s) => s.ports || []) || []
   if (!ports.length) return '尚无可核实的服务地址，请检查网络入口。'
   if (ports.some((p) => p.external && browserPort(p)))
-    return '请到“网络与域名”验证 HTTP 响应，并用浏览器打开核对业务内容。'
+    return onNetwork
+      ? '使用下方按钮检查 HTTP 响应，点击“打开”核对实际业务内容。'
+      : '请到“网络与域名”验证 HTTP 响应，并用浏览器打开核对业务内容。'
   const p = ports[0]
   if (!p) return ''
   if (p.nodePort && !p.external)

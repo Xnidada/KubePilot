@@ -63,6 +63,12 @@ func acceptsGzip(header string) bool {
 // The shell points to a specific set of hashed bundles. Never let a browser
 // reuse that document after an upgrade, even for bookmarked detail routes.
 func serveAppEntry(c *gin.Context, path string) {
-	c.Header("Cache-Control", "no-store, max-age=0")
+	// Revalidation permits a reload of / to replace a pre-upgrade cached
+	// document. Other deep links can be discarded entirely.
+	if c.Request.URL.Path == "/" {
+		c.Header("Cache-Control", "no-cache, max-age=0, must-revalidate")
+	} else {
+		c.Header("Cache-Control", "no-store, max-age=0")
+	}
 	c.File(path)
 }

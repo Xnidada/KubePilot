@@ -613,7 +613,7 @@ export interface RestoreRecordItem {
 }
 
 export const listBackupSchedules = () =>
-  get<{ code: number; data: BackupScheduleItem[] }>('/backups/schedules')
+  get<{ code: number; data: BackupScheduleItem[]; timezone?: string }>('/backups/schedules')
 
 export const createBackupSchedule = (data: {
   name: string

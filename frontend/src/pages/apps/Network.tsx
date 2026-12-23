@@ -305,7 +305,7 @@ export function NetworkPanel(props: PanelProps) {
             <Button onClick={() => show({ bind: false })}>添加访问入口</Button>
           )}
         </div>
-        <Alert type="info" showIcon message={reachHint(app)} />
+        <Alert type="info" showIcon message={reachHint(app, true)} />
         {!app.services?.length && (
           <p>
             {app.services ? '没有匹配的服务，检查访问入口或创建新的服务。' : '无法核实入口，请检查读取权限。'}
