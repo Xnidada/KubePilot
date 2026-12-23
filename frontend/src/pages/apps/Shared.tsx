@@ -289,3 +289,15 @@ export function DomainFields({ t, data, reload }: { t: Target; data: Options; re
     </>
   )
 }
+export function ClaimNotice({ data, selected }: { data?: Options; selected?: string }) {
+  const claim = data?.claims.find((v) => v.name === selected)
+  if (!claim) return null
+  return (
+    <Alert
+      type="warning"
+      showIcon
+      message={`${claim.name} · ${claim.size} · ${claim.class || '未指定存储类型'} · 来源 ${claim.sourceApp || '未记录'}`}
+      description={`${claim.status === 'Bound' ? '已绑定底层存储。' : '待核实存储绑定状态。'}绑定状态不代表卷为空。新应用将能读取和改写原数据，请先核对来源及备份。提交时会检查是否仍有其他负载引用此卷。`}
+    />
+  )
+}

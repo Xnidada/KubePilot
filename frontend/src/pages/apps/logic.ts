@@ -84,12 +84,16 @@ export function findings(app: Details): Finding[] {
       'history',
       'error',
     )
+  // Allow a normal cold start without hiding explicit failures such as
+  // ImagePullBackOff or a scheduling refusal.
+  const starting = app.status === 'Updating' && Date.now() - Date.parse(app.created) < 90000
   for (const p of app.pods || []) {
+    if (starting && !p.reason && ['Pending', 'NotReady'].includes(p.status)) continue
     const item = podIssue(p)
     if (item) items.push(item)
   }
   for (const v of app.volumes) {
-    if (v.type === 'PVC' && v.status && v.status !== 'Bound')
+    if (v.type === 'PVC' && v.status && v.status !== 'Bound' && !(starting && v.status === 'Pending'))
       add(
         '数据卷尚未可用',
         `${v.name} · ${v.status}`,
@@ -107,7 +111,7 @@ export function findings(app: Details): Finding[] {
       'network',
     )
   for (const s of app.services || []) {
-    if (s.endpoints === 0)
+    if (s.endpoints === 0 && !starting && app.status !== 'Updating')
       add('入口没有就绪实例', s.name, '先检查实例就绪状态，再检查选择条件和容器端口。', 'network', 'error')
     if (s.type === 'LoadBalancer' && !s.ports?.some((port) => port.external))
       add('负载均衡器还没有可用地址', s.name, '等待集群分配地址，或联系管理员核对负载均衡组件。', 'network')
@@ -125,9 +129,11 @@ export function findings(app: Details): Finding[] {
   if (app.access === 'domain' && app.domains?.length === 0)
     add('域名尚未绑定', '本次发布要求域名访问。', '检查域名控制器和证书，重新绑定。', 'network', 'error')
   for (const d of app.domains || [])
-    if (!d.addresses.length)
+    if (d.backendValid === false)
+      add('域名指向的服务端口已不可用', d.host, '更新域名，重新选择可用的服务和端口。', 'network', 'error')
+    else if (!d.addresses.length)
       add('域名尚无入口地址', d.host, '检查控制器及域名解析，部分内网入口不会自动报告地址。', 'network')
-  if (app.desired > 0 && app.ready === 0 && !items.length)
+  if (!starting && app.desired > 0 && app.ready === 0 && !items.length)
     add('应用尚未就绪', `0 / ${app.desired}`, '检查启动日志和实例状态。', 'logs')
   return items
 }
@@ -154,6 +160,89 @@ export function normalize(v: Install, storage: boolean, scale: boolean): Install
     delete copy.ingressClass
     delete copy.tls
   }
-  if (copy.storage?.existing) copy.storage = { mount: copy.storage.mount, existing: copy.storage.existing }
+  if (copy.storage?.existing)
+    copy.storage = {
+      mount: copy.storage.mount,
+      existing: copy.storage.existing,
+      ...(copy.storage.uid ? { uid: copy.storage.uid } : {}),
+    }
   return copy
+}
+type Port = NonNullable<Details['services']>[number]['ports'][number]
+const knownInternalPorts = [22, 25, 53, 110, 143, 3306, 5432, 5672, 6379, 9092, 11211, 27017]
+export function browserPort(port: Port) {
+  if (port.protocol !== 'TCP') return false
+  if (port.appProtocol) return ['http', 'https', 'kubernetes.io/h2c'].includes(port.appProtocol.toLowerCase())
+  return !knownInternalPorts.includes(port.port) && !knownInternalPorts.includes(Number(port.target))
+}
+export function website(port: Port) {
+  return port.appProtocol === 'https' || port.port === 443 || Number(port.target) === 443
+    ? 'https://' + port.external
+    : 'http://' + port.external
+}
+export function reachHint(app: Details) {
+  if (app.domains?.length) return '请到“网络与域名”检测 DNS，并从实际用户网络验证网站。'
+  const ports = app.services?.flatMap((s) => s.ports || []) || []
+  if (!ports.length) return '尚无可核实的服务地址，请检查网络入口。'
+  if (ports.some((p) => p.external && browserPort(p)))
+    return '请到“网络与域名”验证 HTTP 响应，并用浏览器打开核对业务内容。'
+  const p = ports[0]
+  if (!p) return ''
+  if (p.nodePort && !p.external)
+    return '当前无法读取节点地址，请联系管理员核实可用节点和端口 ' + p.nodePort + '。'
+  if (p.external)
+    return '请从获准访问该地址的网络，使用对应的 ' + p.protocol + ' 客户端连接 ' + p.external + '。'
+  return (
+    '仅集群内部访问。请在同一集群内的客户端或调用方应用中连接 ' +
+    p.internal +
+    '，核对连接和业务响应。' +
+    (p.port === 6379 ? ' Redis 请使用已配置连接的客户端执行 PING，正常返回 PONG。' : '')
+  )
+}
+
+// Model output is a suggestion for the visible form only. It cannot set a
+// target, credentials, existing data, an execution flag, or arbitrary YAML.
+export function readDraft(text: string) {
+  const raw = JSON.parse(
+    text
+      .trim()
+      .replace(/^\x60{3}(?:json)?\s*/i, '')
+      .replace(/\s*\x60{3}$/, ''),
+  ) as Record<string, unknown>
+  const integer = (n: unknown, min: number, max: number): n is number =>
+    typeof n === 'number' && Number.isInteger(n) && n >= min && n <= max
+  if (
+    !raw ||
+    typeof raw.name !== 'string' ||
+    !/^[a-z]([a-z0-9-]{0,48}[a-z0-9])?$/.test(raw.name) ||
+    typeof raw.image !== 'string' ||
+    !/^[a-z0-9][a-z0-9_\/.:@-]{0,510}$/i.test(raw.image) ||
+    raw.image.includes('//') ||
+    !integer(raw.port, 1, 65535) ||
+    !integer(raw.cpu, 10, 256000) ||
+    !integer(raw.memory, 32, 1048576) ||
+    (raw.access !== 'node' && raw.access !== 'internal') ||
+    typeof raw.persist !== 'boolean'
+  )
+    throw new Error('草稿字段无效')
+  const draft: Install = {
+    name: raw.name,
+    image: raw.image,
+    port: raw.port,
+    access: raw.access,
+    replicas: 1,
+    resources: { cpu: raw.cpu, memory: raw.memory },
+  }
+  if (raw.persist) {
+    if (
+      !integer(raw.size, 1, 16384) ||
+      typeof raw.mount !== 'string' ||
+      !/^\/[a-z0-9._/-]+$/i.test(raw.mount) ||
+      raw.mount.includes('..') ||
+      raw.mount.includes('//')
+    )
+      throw new Error('保存目录无效')
+    draft.storage = { size: raw.size, mount: raw.mount }
+  }
+  return draft
 }

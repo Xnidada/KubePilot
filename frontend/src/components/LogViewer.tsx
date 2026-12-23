@@ -1,13 +1,13 @@
-import { useState, useEffect, useRef } from 'react'
+import { get } from '../api/request'
+import { useState, useEffect, useRef, useMemo } from 'react'
+import { Modal, Button, Space, Input, Spin, Switch, Select } from 'antd'
 import {
-  Modal, Button, Space, Input, Spin, Switch, Select, message
-} from 'antd'
-import {
-  DownloadOutlined, SearchOutlined, SyncOutlined,
-  ArrowUpOutlined, ArrowDownOutlined
+  DownloadOutlined,
+  SearchOutlined,
+  SyncOutlined,
+  ArrowUpOutlined,
+  ArrowDownOutlined,
 } from '@ant-design/icons'
-
-
 
 interface LogViewerProps {
   visible: boolean
@@ -31,91 +31,51 @@ const LogViewer: React.FC<LogViewerProps> = ({
   const [searchText, setSearchText] = useState('')
   const [tailLines, setTailLines] = useState(100)
   const [autoRefresh, setAutoRefresh] = useState(false)
-  const [highlightedLogs, setHighlightedLogs] = useState<string>('')
+  const [previous, setPrevious] = useState(false)
+  const [revision, bump] = useState(0)
   const logContainerRef = useRef<HTMLPreElement>(null)
-  const refreshTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   useEffect(() => {
-    if (visible) {
-      fetchLogs()
-    }
-    return () => {
-      stopAutoRefresh()
-    }
-  }, [visible, tailLines])
-
-  useEffect(() => {
-    if (autoRefresh) {
-      startAutoRefresh()
-    } else {
-      stopAutoRefresh()
-    }
-    return () => stopAutoRefresh()
-  }, [autoRefresh])
-
-  useEffect(() => {
-    highlightLogs()
-  }, [logs, searchText])
-
-  const fetchLogs = async () => {
-    setLoading(true)
-    try {
-      const token = getAuthToken()
-      const response = await fetch(
-        `/api/v1/clusters/${clusterId}/workloads/pods/${namespace}/${podName}/logs?tail=${tailLines}&container=${containerName || ''}`,
-        { headers: { 'Authorization': `Bearer ${token}` } }
-      )
-
-      // 检查响应类型
-      const contentType = response.headers.get('content-type')
-      if (contentType && contentType.includes('application/json')) {
-        // JSON 响应
-        const res = await response.json()
-        if (res.code === 0) {
-          setLogs(res.data || 'No logs available')
-        } else {
-          message.error(res.message || '获取日志失败')
-        }
-      } else {
-        // 纯文本响应（日志内容）
-        const text = await response.text()
-        if (response.ok) {
-          setLogs(text || 'No logs available')
-        } else {
-          message.error('获取日志失败')
+    if (!visible) return
+    const cancel = new AbortController()
+    let timer: number | undefined
+    const load = async () => {
+      try {
+        const raw = await get<string>(`/clusters/${clusterId}/workloads/pods/${namespace}/${podName}/logs`, {
+          params: { tail: tailLines, container: containerName, previous },
+          signal: cancel.signal,
+          responseType: 'text',
+          transformResponse: [(text) => text],
+        })
+        if (!cancel.signal.aborted) setLogs(raw || '此容器还没有输出日志')
+      } catch {
+        if (!cancel.signal.aborted)
+          setLogs(
+            previous ? '无法读取上次日志，可能没有重启或记录已过期。' : '无法读取日志，请核对实例和容器。',
+          )
+      } finally {
+        if (!cancel.signal.aborted) {
+          setLoading(false)
+          if (autoRefresh && !previous) timer = window.setTimeout(load, 5000)
         }
       }
-    } catch (e) {
-      console.error(e)
-      message.error('获取日志失败')
-    } finally {
-      setLoading(false)
     }
-  }
-
-  const startAutoRefresh = () => {
-    refreshTimerRef.current = setInterval(() => {
-      fetchLogs()
-    }, 5000)
-  }
-
-  const stopAutoRefresh = () => {
-    if (refreshTimerRef.current) {
-      clearInterval(refreshTimerRef.current)
-      refreshTimerRef.current = null
+    setLoading(true)
+    setLogs('')
+    void load()
+    return () => {
+      cancel.abort()
+      window.clearTimeout(timer)
     }
-  }
+  }, [visible, clusterId, namespace, podName, containerName, tailLines, autoRefresh, previous, revision])
 
-  const highlightLogs = () => {
-    if (!searchText) {
-      setHighlightedLogs(logs)
-      return
-    }
-
-    const regex = new RegExp(`(${searchText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi')
-    const highlighted = logs.replace(regex, '<mark style="background: #ffd700; padding: 0 2px; border-radius: 2px;">$1</mark>')
-    setHighlightedLogs(highlighted)
-  }
+  const highlightedLogs = useMemo(() => {
+    if (!searchText) return logs
+    const escaped = searchText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return logs
+      .split(new RegExp('(' + escaped + ')', 'gi'))
+      .map((part, i) => (i % 2 === 1 ? <mark key={i}>{part}</mark> : part))
+  }, [logs, searchText])
 
   const handleDownload = () => {
     const blob = new Blob([logs], { type: 'text/plain' })
@@ -149,6 +109,15 @@ const LogViewer: React.FC<LogViewerProps> = ({
       <div style={{ marginBottom: 16 }}>
         <Space wrap>
           <Select
+            aria-label="日志来源"
+            value={previous ? 'previous' : 'current'}
+            onChange={(v) => setPrevious(v === 'previous')}
+            options={[
+              { label: '当前容器', value: 'current' },
+              { label: '上次退出的容器', value: 'previous' },
+            ]}
+          />
+          <Select
             value={tailLines}
             onChange={setTailLines}
             style={{ width: 120 }}
@@ -167,12 +136,13 @@ const LogViewer: React.FC<LogViewerProps> = ({
             style={{ width: 200 }}
           />
           <Switch
-            checked={autoRefresh}
+            disabled={previous}
+            checked={autoRefresh && !previous}
             onChange={setAutoRefresh}
             checkedChildren="自动刷新"
             unCheckedChildren="手动"
           />
-          <Button icon={<SyncOutlined />} onClick={fetchLogs}>
+          <Button icon={<SyncOutlined />} onClick={() => bump((n) => n + 1)}>
             刷新
           </Button>
           <Button icon={<DownloadOutlined />} onClick={handleDownload}>
@@ -206,22 +176,12 @@ const LogViewer: React.FC<LogViewerProps> = ({
             whiteSpace: 'pre-wrap',
             wordBreak: 'break-all',
           }}
-          dangerouslySetInnerHTML={{ __html: highlightedLogs }}
-        />
+        >
+          {highlightedLogs}
+        </pre>
       )}
     </Modal>
   )
-}
-
-function getAuthToken(): string {
-  const token = localStorage.getItem('auth-storage')
-  if (token) {
-    try {
-      const authData = JSON.parse(token)
-      return authData?.state?.token || ''
-    } catch { return '' }
-  }
-  return ''
 }
 
 export default LogViewer

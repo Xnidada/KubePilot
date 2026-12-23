@@ -2,13 +2,18 @@ package appcenter
 
 import (
 	"fmt"
+	"slices"
+	"strings"
+
 	"github.com/gin-gonic/gin"
+	"github.com/kubepilot/kubepilot/internal/k8s"
 	"github.com/kubepilot/kubepilot/internal/pkg/response"
 	core "k8s.io/api/core/v1"
 	network "k8s.io/api/networking/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
-	"strings"
+	"k8s.io/utils/ptr"
 )
 
 func (r *request) options(c *gin.Context) {
@@ -20,8 +25,9 @@ func (r *request) options(c *gin.Context) {
 			warnings = append(warnings, "无法读取已有数据卷")
 		} else {
 			for _, v := range items.Items {
-				if v.DeletionTimestamp == nil {
-					claims = append(claims, gin.H{"name": v.Name, "status": v.Status.Phase, "size": v.Spec.Resources.Requests.Storage().String()})
+				if writableClaim(&v) {
+					claims = append(claims, gin.H{"name": v.Name, "uid": v.UID, "status": v.Status.Phase, "size": v.Spec.Resources.Requests.Storage().String(),
+						"class": ptr.Deref(v.Spec.StorageClassName, ""), "sourceApp": v.Labels[application]})
 				}
 			}
 		}
@@ -65,34 +71,40 @@ func (r *request) options(c *gin.Context) {
 	response.Success(c, gin.H{"classes": classes, "ingresses": ingresses, "claims": claims, "registries": registries, "certs": certs, "warnings": warnings, "grants": grants})
 }
 
-func (r *request) checkClaim(s *storage) error {
-	if s.Existing != "" {
-		if !r.can("pvcs", "view") {
-			return fmt.Errorf("没有查看数据卷的权限")
-		}
-		v, err := r.client.CoreV1().PersistentVolumeClaims(r.ns).Get(r.ctx, s.Existing, meta.GetOptions{})
-		if err != nil || v.DeletionTimestamp != nil || v.Status.Phase == core.ClaimLost {
-			return fmt.Errorf("所选数据卷不可用")
-		}
-		if !r.can("pods", "view") {
-			return fmt.Errorf("无法检查数据卷是否正在使用，请联系管理员")
-		}
-		pods, err := r.client.CoreV1().Pods(r.ns).List(r.ctx, meta.ListOptions{})
-		if err != nil {
-			return fmt.Errorf("无法核实数据卷占用，请稍后再试")
-		}
-		for _, pod := range pods.Items {
-			if pod.Status.Phase == core.PodSucceeded || pod.Status.Phase == core.PodFailed {
-				continue
-			}
-			for _, vol := range pod.Spec.Volumes {
-				if vol.PersistentVolumeClaim != nil && vol.PersistentVolumeClaim.ClaimName == s.Existing {
-					return fmt.Errorf("已有实例使用此卷，请勿重复挂载")
-				}
-			}
-		}
-		return nil
+func writableClaim(v *core.PersistentVolumeClaim) bool {
+	if v.DeletionTimestamp != nil || v.Status.Phase == core.ClaimLost ||
+		v.Spec.VolumeMode != nil && *v.Spec.VolumeMode == core.PersistentVolumeBlock {
+		return false
 	}
+	return len(v.Spec.AccessModes) == 0 || slices.ContainsFunc(v.Spec.AccessModes, func(m core.PersistentVolumeAccessMode) bool {
+		return m == core.ReadWriteOnce || m == core.ReadWriteOncePod || m == core.ReadWriteMany
+	})
+}
+
+func (r *request) existingClaim(s *storage, expected types.UID, checkUse bool) (*core.PersistentVolumeClaim, error) {
+	if !r.can("pvcs", "view") {
+		return nil, fmt.Errorf("没有查看数据卷的权限")
+	}
+	v, err := r.client.CoreV1().PersistentVolumeClaims(r.ns).Get(r.ctx, s.Existing, meta.GetOptions{})
+	if err != nil || !writableClaim(v) || s.UID != "" && string(v.UID) != s.UID || expected != "" && v.UID != expected {
+		return nil, fmt.Errorf("所选数据卷已变更或不支持文件读写，请刷新核对")
+	}
+	if checkUse {
+		if !r.can("pods", "view") {
+			return nil, fmt.Errorf("无法检查数据卷是否正在使用，请联系管理员")
+		}
+		used, err := k8s.ClaimInUse(r.ctx, r.client, r.ns, s.Existing)
+		if err != nil {
+			return nil, fmt.Errorf("无法核实数据卷占用，请稍后再试")
+		}
+		if used {
+			return nil, fmt.Errorf("仍有实例或工作负载引用此卷，包括已暂停的应用，请勿重复挂载")
+		}
+	}
+	return v, nil
+}
+
+func (r *request) checkStorageClass(s *storage) error {
 	if !r.can("pvcs", "create") {
 		return fmt.Errorf("缺少创建数据卷的权限")
 	}
@@ -166,8 +178,17 @@ type creation struct {
 }
 
 func (r *request) installApp(c *gin.Context, dry bool) {
-	var in install
-	if !bind(c, &in) {
+	var payload struct {
+		install
+		Resume *resumeHandle `json:"resume"`
+	}
+	if !bind(c, &payload) {
+		return
+	}
+	in := payload.install
+	p, ok := r.recall(c, in, payload.Resume, false)
+	if !ok || dry && payload.Resume != nil {
+		response.Error(c, 409, expiredRetry)
 		return
 	}
 	if in.Template != "" {
@@ -182,7 +203,7 @@ func (r *request) installApp(c *gin.Context, dry bool) {
 	if !r.require(c, "services", "create") {
 		return
 	}
-	b, err := in.build(r.ns)
+	b, err := in.buildFor(r.ns, p.instance)
 	if err != nil {
 		response.BadRequest(c, err.Error())
 		return
@@ -199,13 +220,43 @@ func (r *request) installApp(c *gin.Context, dry bool) {
 			return
 		}
 		s, err := r.client.CoreV1().Secrets(r.ns).Get(r.ctx, in.PullSecret, meta.GetOptions{})
-		if err != nil || s.Type != core.SecretTypeDockerConfigJson {
+		if err != nil || s.DeletionTimestamp != nil || s.Type != core.SecretTypeDockerConfigJson {
 			response.BadRequest(c, "镜像仓库凭据不可用")
 			return
 		}
 	}
 	if in.Storage != nil {
-		if err := r.checkClaim(in.Storage); err != nil {
+		if b.claim != nil && !r.require(c, "pvcs", "create") {
+			return
+		}
+		if b.claim != nil && p.claim == "" {
+			err = r.checkStorageClass(in.Storage)
+		} else {
+			s := *in.Storage
+			if b.claim != nil {
+				s.Existing = b.claim.Name
+			}
+			var claim *core.PersistentVolumeClaim
+			claim, err = r.existingClaim(&s, p.claim, p.deployment == "")
+			if err == nil {
+				if b.claim != nil && !p.owns(claim, in.Name, p.claim) {
+					response.Error(c, 409, "原申请的数据卷已变化，请核对同名资源")
+					return
+				}
+				if sub := databaseSubPath(in.Template); sub != "" {
+					layout := claim.Annotations[dataLayout]
+					if b.claim != nil && layout != sub || layout != "" && layout != sub {
+						response.Error(c, 409, "数据卷目录与数据库模板不一致，请核对原应用和数据目录")
+						return
+					}
+					if layout == sub {
+						b.deployment.Spec.Template.Spec.Containers[0].VolumeMounts[0].SubPath = sub
+					}
+				}
+				p.claim = claim.UID
+			}
+		}
+		if err != nil {
 			response.BadRequest(c, err.Error())
 			return
 		}
@@ -213,12 +264,23 @@ func (r *request) installApp(c *gin.Context, dry bool) {
 	if b.hpa != nil && !r.require(c, "hpas", "create") {
 		return
 	}
+	if in.Storage != nil || b.hpa != nil {
+		if !r.ensureNoPolicy(c, in.Name) {
+			return
+		}
+	}
+	if payload.Resume != nil {
+		if err := r.checkCompleted(in, b, p); err != nil {
+			response.Error(c, 409, err.Error())
+			return
+		}
+	}
 	var ing *network.Ingress
 	if in.Access == "domain" {
 		if !r.require(c, "ingresses", "create") {
 			return
 		}
-		ing, err = r.ingress(in, b.service, "")
+		ing, err = r.ingress(in, b.service, string(p.deployment))
 		if err != nil {
 			response.BadRequest(c, err.Error())
 			return
@@ -228,40 +290,54 @@ func (r *request) installApp(c *gin.Context, dry bool) {
 	coreAPI := r.client.CoreV1()
 	if b.claim != nil {
 		jobs = append(jobs, creation{"数据卷 " + b.claim.Name, func(o meta.CreateOptions) error {
-			_, e := coreAPI.PersistentVolumeClaims(r.ns).Create(r.ctx, b.claim, o)
+			v, e := coreAPI.PersistentVolumeClaims(r.ns).Create(r.ctx, b.claim, o)
+			if e == nil && len(o.DryRun) == 0 {
+				p.claim = v.UID
+			}
 			return e
 		}})
 	}
 	if b.secret != nil {
-		jobs = append(jobs, creation{"敏感变量 " + b.secret.Name, func(o meta.CreateOptions) error { _, e := coreAPI.Secrets(r.ns).Create(r.ctx, b.secret, o); return e }})
+		jobs = append(jobs, creation{"敏感变量 " + b.secret.Name, func(o meta.CreateOptions) error {
+			v, e := coreAPI.Secrets(r.ns).Create(r.ctx, b.secret, o)
+			if e == nil && len(o.DryRun) == 0 {
+				p.secret = v.UID
+			}
+			return e
+		}})
 	}
-	var uid string
 	jobs = append(jobs, creation{"应用 " + in.Name, func(o meta.CreateOptions) error {
 		d, e := r.client.AppsV1().Deployments(r.ns).Create(r.ctx, b.deployment, o)
 		if e == nil && len(o.DryRun) == 0 {
-			uid = string(d.UID)
+			p.deployment, p.generation = d.UID, d.Generation
 		}
 		return e
 	}}, creation{"访问入口 " + in.Name, func(o meta.CreateOptions) error {
-		if uid != "" {
-			b.service.Labels[ownedBy] = uid
+		if p.deployment != "" {
+			b.service.Labels[ownedBy] = string(p.deployment)
 		}
-		_, e := coreAPI.Services(r.ns).Create(r.ctx, b.service, o)
+		v, e := coreAPI.Services(r.ns).Create(r.ctx, b.service, o)
+		if e == nil && len(o.DryRun) == 0 {
+			p.service = v.UID
+		}
 		return e
 	}})
 	if ing != nil {
 		jobs = append(jobs, creation{"域名 " + in.Domain, func(o meta.CreateOptions) error {
-			if uid != "" {
-				ing.Labels[ownedBy] = uid
+			if p.deployment != "" {
+				ing.Labels[ownedBy] = string(p.deployment)
 			}
-			_, e := r.client.NetworkingV1().Ingresses(r.ns).Create(r.ctx, ing, o)
+			v, e := r.client.NetworkingV1().Ingresses(r.ns).Create(r.ctx, ing, o)
+			if e == nil && len(o.DryRun) == 0 {
+				p.ingress, p.ingressGeneration = v.UID, v.Generation
+			}
 			return e
 		}})
 	}
 	if b.hpa != nil {
 		jobs = append(jobs, creation{"自动扩容", func(o meta.CreateOptions) error {
-			if uid != "" {
-				b.hpa.Labels[ownedBy] = uid
+			if p.deployment != "" {
+				b.hpa.Labels[ownedBy] = string(p.deployment)
 			}
 			_, e := r.client.AutoscalingV2().HorizontalPodAutoscalers(r.ns).Create(r.ctx, b.hpa, o)
 			return e
@@ -269,17 +345,23 @@ func (r *request) installApp(c *gin.Context, dry bool) {
 	}
 	// Recheck admission on submit. A successful preview never grants future rights.
 	names := []string{}
-	for _, j := range jobs {
+	for i, j := range jobs {
+		names = append(names, j.name)
+		if i < p.completed {
+			continue
+		}
 		if err := j.run(meta.CreateOptions{DryRun: []string{meta.DryRunAll}}); err != nil {
 			fail(c, "预检"+j.name, err)
 			return
 		}
-		names = append(names, j.name)
 	}
 	if dry {
 		warnings := r.capacityWarnings(b)
 		if in.Storage != nil {
 			warnings = append(warnings, "使用独占数据卷，更新版本会先停止旧实例。卸载保留数据卷，数据卷不等同于备份")
+			if in.Storage.Existing != "" {
+				warnings = append(warnings, "新应用可读写已有数据。请核对原应用、版本和数据目录，数据库的初始化密码不会重置已有账号")
+			}
 		}
 		if in.Access == "node" || in.Access == "external" {
 			warnings = append(warnings, "端口的实际可达范围取决于节点网络和防火墙，请核对是否会暴露到公网")
@@ -293,11 +375,29 @@ func (r *request) installApp(c *gin.Context, dry bool) {
 		response.Success(c, gin.H{"steps": names, "warnings": warnings})
 		return
 	}
-	for i, j := range jobs {
-		if err := j.run(meta.CreateOptions{}); err != nil {
-			response.SuccessWithMessage(c, stepError(j.name, err), gin.H{"partial": true, "completed": names[:i], "remaining": names[i:], "uid": uid})
+	if payload.Resume != nil {
+		if _, ok := r.recall(c, in, payload.Resume, true); !ok {
+			response.Error(c, 409, expiredRetry)
 			return
 		}
 	}
-	response.Created(c, gin.H{"completed": names, "uid": uid})
+	for i, j := range jobs {
+		if i < p.completed {
+			continue
+		}
+		if err := j.run(meta.CreateOptions{}); err != nil {
+			if i == 0 {
+				fail(c, j.name, err)
+				return
+			}
+			p.completed = i
+			data := gin.H{"partial": true, "completed": names[:i], "remaining": names[i:], "uid": p.deployment}
+			if h := r.remember(c, in, p); h != nil {
+				data["resume"] = h
+			}
+			response.SuccessWithMessage(c, stepError(j.name, err), data)
+			return
+		}
+	}
+	response.Created(c, gin.H{"completed": names, "uid": p.deployment})
 }

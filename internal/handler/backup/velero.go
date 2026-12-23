@@ -60,6 +60,10 @@ func submit(ctx context.Context, clusterID uint, kind, name string, spec map[str
 	if err != nil {
 		return "", err
 	}
+	return submitTo(ctx, dyn, kind, name, spec)
+}
+
+func submitTo(ctx context.Context, dyn dynamic.Interface, kind, name string, spec map[string]any) (string, error) {
 	gvr := veleroBackupGVR
 	if kind == "Restore" {
 		gvr = veleroRestoreGVR
@@ -73,7 +77,7 @@ func submit(ctx context.Context, clusterID uint, kind, name string, spec map[str
 	if err != nil {
 		return "", err
 	}
-	if result.GetUID() == "" {
+	if result == nil || result.GetUID() == "" {
 		return "", fmt.Errorf("missing Velero UID")
 	}
 	return string(result.GetUID()), nil
@@ -84,11 +88,15 @@ func objectStatus(ctx context.Context, id uint, gvr schema.GroupVersionResource,
 	if err != nil {
 		return nil, err
 	}
+	return readSubmitted(ctx, dyn, gvr, name, uid)
+}
+
+func readSubmitted(ctx context.Context, dyn dynamic.Interface, gvr schema.GroupVersionResource, name, uid string) (*unstructured.Unstructured, error) {
 	item, err := dyn.Resource(gvr).Namespace(veleroNamespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return nil, err
 	}
-	if uid == "" || string(item.GetUID()) != uid {
+	if item == nil || uid == "" || string(item.GetUID()) != uid {
 		return nil, fmt.Errorf("Velero UID mismatch")
 	}
 	return item, nil

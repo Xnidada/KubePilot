@@ -156,6 +156,7 @@ func registerAPIPolicies(registry *authz.Registry) {
 	registry.MustRegister("POST", "/api/v1/clusters/:id/workloads/gateway-api/install", authz.Policy{Resource: "clusters", Action: "admin", Scope: authz.ScopeCluster})
 	registry.MustRegister("GET", "/api/v1/clusters/:id/workloads/pvcs", authz.Policy{Resource: "pvcs", Action: "view", Scope: authz.ScopeNamespaceList, AllowFilteredNamespaceList: true})
 	registry.MustRegister("POST", "/api/v1/clusters/:id/workloads/pvcs", authz.Policy{Resource: "pvcs", Action: "create", Scope: authz.ScopeNamespaceList})
+	registry.MustRegister("GET", "/api/v1/clusters/:id/workloads/pvcs/:ns/:name/usage", authz.Policy{Resource: "pvcs", Action: "view", Scope: authz.ScopeNamespace})
 	registry.MustRegister("GET", "/api/v1/clusters/:id/workloads/pvcs/:ns/:name", authz.Policy{Resource: "pvcs", Action: "view", Scope: authz.ScopeNamespace})
 	registry.MustRegister("PUT", "/api/v1/clusters/:id/workloads/pvcs/:ns/:name", authz.Policy{Resource: "pvcs", Action: "edit", Scope: authz.ScopeNamespace})
 	registry.MustRegister("DELETE", "/api/v1/clusters/:id/workloads/pvcs/:ns/:name", authz.Policy{Resource: "pvcs", Action: "delete", Scope: authz.ScopeNamespace})

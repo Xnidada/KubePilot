@@ -86,3 +86,74 @@ test('AI proposals include the exact scoped target and never auto-submit values'
   assert.match(prompt, /7.*qa.*shop/)
   assert.match(prompt, /只读/)
 })
+test('cold start does not show an entry failure before a pod has started', () => {
+  const startup = {
+    ...example,
+    created: new Date().toISOString(),
+    ready: 0,
+    status: 'Updating',
+    services: [{ name: 'web', endpoints: 0, ports: [] }],
+    pods: [{ name: 'web', status: 'Pending' }],
+  }
+  assert.equal(logic.findings(startup).length, 0)
+  assert.equal(
+    logic.findings({ ...startup, pods: [{ name: 'web', status: 'ErrImagePull' }] })[0].severity,
+    'error',
+  )
+  assert.equal(logic.findings({ ...startup, created: '2020-01-01T00:00:00Z' })[0].title, '等待调度或存储')
+})
+
+test('the selected claim identity survives preview', () => {
+  const input = { storage: { existing: 'files', uid: 'old', class: 'unused', mount: '/data' } }
+  assert.equal(logic.normalize(input, true, false).storage.uid, 'old')
+})
+test('a TCP database has an internal client check instead of browser instructions', () => {
+  const port = { protocol: 'TCP', port: 6379, target: '6379', internal: 'redis.team.svc:6379', external: '' }
+  assert.equal(logic.browserPort(port), false)
+  const hint = logic.reachHint({ ...example, services: [{ ports: [port] }] })
+  assert.match(hint, /redis.team.svc:6379.*PING/)
+  assert.doesNotMatch(hint, /浏览器|DNS/)
+  assert.equal(logic.browserPort({ ...port, protocol: 'UDP', port: 80, target: '80' }), false)
+  assert.equal(logic.website({ ...port, appProtocol: 'https', external: 'web:30443' }), 'https://web:30443')
+})
+test('model draft cannot change target, attach credentials or adopt an old volume', () => {
+  const input = {
+    name: 'web',
+    image: 'nginx:stable-alpine',
+    port: 80,
+    cpu: 500,
+    memory: 512,
+    access: 'node',
+    persist: true,
+    mount: '/data',
+    size: 5,
+  }
+  const plan = logic.readDraft(
+    JSON.stringify({
+      ...input,
+      cluster: 22,
+      ns: 'prod',
+      env: [{ name: 'PASSWORD' }],
+      existing: 'old',
+      replicas: 50,
+      pullSecret: 'prod',
+    }),
+  )
+  assert.deepEqual(structuredClone(plan), {
+    name: 'web',
+    image: input.image,
+    port: 80,
+    resources: { cpu: 500, memory: 512 },
+    access: 'node',
+    replicas: 1,
+    storage: { size: 5, mount: '/data' },
+  })
+  for (const bad of [
+    { access: 'external' },
+    { port: -1 },
+    { mount: '/../root' },
+    { image: 'https://invalid' },
+  ]) {
+    assert.throws(() => logic.readDraft(JSON.stringify({ ...input, ...bad })))
+  }
+})

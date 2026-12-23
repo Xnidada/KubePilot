@@ -544,26 +544,45 @@ export const resetEventForwardStats = () => {
 
 // ==================== 备份 ====================
 
+interface BackupCluster {
+  id: number
+  name: string
+  display_name: string
+}
+
 export interface BackupScheduleItem {
   velero_confirmed: boolean
   id: number
   name: string
   cluster_id: number
+  cluster?: BackupCluster
   namespaces: string
   resources: string
   schedule: string
   ttl: string
   status: string
   storage_location?: string
-  last_backup: string
+  last_backup: string | null
   created_at: string
+  updated_at: string
 }
 
 export interface BackupRecordItem {
   phase?: string
+  velero_submitted: boolean
+  check?: {
+    phase: string
+    storage_location: string
+    snapshots_attempted: number | null
+    snapshots_completed: number | null
+    csi_attempted: number | null
+    csi_completed: number | null
+  }
   id: number
   backup_name: string
   cluster_id: number
+  cluster?: BackupCluster
+  schedule_id?: number | null
   namespaces: string
   resources: string
   status: string
@@ -577,9 +596,12 @@ export interface BackupRecordItem {
 
 export interface RestoreRecordItem {
   phase?: string
+  velero_submitted: boolean
   id: number
   backup_id: number
+  backup?: Pick<BackupRecordItem, 'backup_name' | 'namespaces' | 'cluster_id'>
   cluster_id: number
+  cluster?: BackupCluster
   restore_name: string
   namespaces: string
   status: string
@@ -611,8 +633,8 @@ export const deleteBackupSchedule = (id: number) => del(`/backups/schedules/${id
 export const pauseBackupSchedule = (id: number) =>
   post<{ code: number; data: BackupScheduleItem }>(`/backups/schedules/${id}/pause`)
 
-export const resumeBackupSchedule = (id: number) =>
-  post<{ code: number; data: BackupScheduleItem }>(`/backups/schedules/${id}/resume`, { confirm_velero: true })
+export const resumeBackupSchedule = (id: number, updated_at: string) =>
+  post<{ code: number; data: BackupScheduleItem }>(`/backups/schedules/${id}/resume`, { confirm_velero: true, updated_at })
 
 export const clearBackupCron = (id: number) =>
   del<{ code: number; data: BackupScheduleItem }>(`/backups/schedules/${id}/cron`)
@@ -620,10 +642,14 @@ export const clearBackupCron = (id: number) =>
 export const listBackupRecords = () =>
   get<{ code: number; data: BackupRecordItem[] }>('/backups')
 
+export const getBackupRecord = (id: number) =>
+  get<{ code: number; data: BackupRecordItem }>(`/backups/${id}`)
+
 export const createBackupRecord = (data: {
   cluster_id: number
   backup_name: string
   namespaces?: string[]
+  project_namespace?: string
   resources?: string[]
   ttl?: string
 }) => post<{ code: number; data: BackupRecordItem }>('/backups', data)

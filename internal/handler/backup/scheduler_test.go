@@ -20,12 +20,13 @@ func TestSchedulerAddRemove(t *testing.T) {
 	sched := NewScheduler(nil, zap.NewNop(), runner)
 
 	s := model.BackupSchedule{
-		ID:        42,
-		Name:      "t",
-		ClusterID: 1,
-		Schedule:  "@every 1h",
-		Status:    "active",
-		TTL:       "720h",
+		ID:              42,
+		Name:            "t",
+		ClusterID:       1,
+		Schedule:        "@every 1h",
+		Status:          "active",
+		VeleroConfirmed: true,
+		TTL:             "720h",
 	}
 	if err := sched.Add(s); err != nil {
 		t.Fatal(err)
@@ -51,9 +52,10 @@ func TestSchedulerAddRemove(t *testing.T) {
 func TestSchedulerSyncPauseAndEmpty(t *testing.T) {
 	sched := NewScheduler(nil, zap.NewNop(), &captureRunner{})
 	s := model.BackupSchedule{
-		ID:       7,
-		Schedule: "@every 1h",
-		Status:   "active",
+		ID:              7,
+		Schedule:        "@every 1h",
+		Status:          "active",
+		VeleroConfirmed: true,
 	}
 	if err := sched.Add(s); err != nil {
 		t.Fatal(err)
@@ -79,11 +81,28 @@ func TestSchedulerSyncPauseAndEmpty(t *testing.T) {
 func TestSchedulerRejectsInvalidCron(t *testing.T) {
 	sched := NewScheduler(nil, zap.NewNop(), &captureRunner{})
 	err := sched.Add(model.BackupSchedule{
-		ID:       1,
-		Schedule: "not a cron",
-		Status:   "active",
+		ID:              1,
+		Schedule:        "not a cron",
+		Status:          "active",
+		VeleroConfirmed: true,
 	})
 	if err == nil {
 		t.Fatal("expected invalid cron error")
+	}
+}
+
+func TestSchedulerRejectsUnconfirmedSchedules(t *testing.T) {
+	scheduler := NewScheduler(nil, nil, &captureRunner{})
+	s := model.BackupSchedule{ID: 9, Status: "active", Schedule: "@daily"}
+	if err := scheduler.Add(s); err != nil || scheduler.ActiveCount() != 0 {
+		t.Fatalf("unconfirmed schedule registered: %v", err)
+	}
+	s.VeleroConfirmed = true
+	if err := scheduler.Sync(s); err != nil || scheduler.ActiveCount() != 1 {
+		t.Fatalf("confirmed schedule missing: %v", err)
+	}
+	s.Status = "unconfirmed"
+	if err := scheduler.Sync(s); err != nil || scheduler.ActiveCount() != 0 {
+		t.Fatalf("unconfirmed status must unregister schedule: %v", err)
 	}
 }

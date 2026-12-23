@@ -52,12 +52,12 @@ func (m *Module) Menus() []module.MenuItem {
 }
 
 func (m *Module) RegisterPolicies(reg *authz.Registry) {
-	reg.MustRegister("GET", "/api/v1/backups", authz.Policy{Resource: "backups", Action: "view", Scope: authz.ScopePlatform})
+	reg.MustRegister("GET", "/api/v1/backups", authz.Policy{Resource: "backups", Action: "view", Scope: authz.ScopeHandler})
 	reg.MustRegister("POST", "/api/v1/backups", authz.Policy{Resource: "backups", Action: "create", Scope: authz.ScopeHandler})
 	reg.MustRegister("GET", "/api/v1/backups/:id", authz.Policy{Resource: "backups", Action: "view", Scope: authz.ScopeHandler})
 	reg.MustRegister("DELETE", "/api/v1/backups/:id", authz.Policy{Resource: "backups", Action: "delete", Scope: authz.ScopeHandler})
 	reg.MustRegister("POST", "/api/v1/backups/batch-delete", authz.Policy{Resource: "backups", Action: "delete", Scope: authz.ScopeHandler})
-	reg.MustRegister("GET", "/api/v1/backups/schedules", authz.Policy{Resource: "backups", Action: "view", Scope: authz.ScopePlatform})
+	reg.MustRegister("GET", "/api/v1/backups/schedules", authz.Policy{Resource: "backups", Action: "view", Scope: authz.ScopeHandler})
 	reg.MustRegister("POST", "/api/v1/backups/schedules", authz.Policy{Resource: "backups", Action: "create", Scope: authz.ScopeHandler})
 	reg.MustRegister("PUT", "/api/v1/backups/schedules/:id", authz.Policy{Resource: "backups", Action: "create", Scope: authz.ScopeHandler})
 	reg.MustRegister("DELETE", "/api/v1/backups/schedules/:id", authz.Policy{Resource: "backups", Action: "delete", Scope: authz.ScopeHandler})
@@ -65,7 +65,7 @@ func (m *Module) RegisterPolicies(reg *authz.Registry) {
 	reg.MustRegister("POST", "/api/v1/backups/schedules/:id/resume", authz.Policy{Resource: "backups", Action: "create", Scope: authz.ScopeHandler})
 	reg.MustRegister("DELETE", "/api/v1/backups/schedules/:id/cron", authz.Policy{Resource: "backups", Action: "create", Scope: authz.ScopeHandler})
 	reg.MustRegister("POST", "/api/v1/backups/restore", authz.Policy{Resource: "backups", Action: "execute", Scope: authz.ScopeHandler})
-	reg.MustRegister("GET", "/api/v1/backups/restores", authz.Policy{Resource: "backups", Action: "view", Scope: authz.ScopePlatform})
+	reg.MustRegister("GET", "/api/v1/backups/restores", authz.Policy{Resource: "backups", Action: "view", Scope: authz.ScopeHandler})
 	reg.MustRegister("DELETE", "/api/v1/backups/restores/:id", authz.Policy{Resource: "backups", Action: "delete", Scope: authz.ScopeHandler})
 	reg.MustRegister("POST", "/api/v1/backups/restores/batch-delete", authz.Policy{Resource: "backups", Action: "delete", Scope: authz.ScopeHandler})
 }
@@ -80,7 +80,7 @@ func (m *Module) ensureHandler(host *module.Host) *backupHandler.Handler {
 func (m *Module) Start(ctx context.Context, host *module.Host) error {
 	h := m.ensureHandler(host)
 	// Schedules made by the simulator have never been approved for external writes.
-	if err := host.DB.Model(&model.BackupSchedule{}).Where("status = ? AND velero_confirmed = ?", "active", false).
+	if err := host.DB.Model(&model.BackupSchedule{}).Where("status <> ? AND velero_confirmed = ?", "unconfirmed", false).
 		UpdateColumn("status", "unconfirmed").Error; err != nil {
 		return err
 	}
@@ -122,18 +122,20 @@ func (m *Module) StatusDetails(ctx context.Context) map[string]any {
 	if m.scheduler == nil {
 		return nil
 	}
-	var active, paused, failedRecent int64
+	var active, paused, unconfirmed, failedRecent int64
 	db := m.scheduler.DB()
 	if db != nil {
-		_ = db.Model(&model.BackupSchedule{}).Where("status = ?", "active").Count(&active).Error
+		_ = db.Model(&model.BackupSchedule{}).Where("status = ? AND velero_confirmed = ?", "active", true).Count(&active).Error
 		_ = db.Model(&model.BackupSchedule{}).Where("status = ?", "paused").Count(&paused).Error
+		_ = db.Model(&model.BackupSchedule{}).Where("status = ?", "unconfirmed").Count(&unconfirmed).Error
 		_ = db.Model(&model.BackupRecord{}).Where("status = ? AND created_at > ?", "failed", time.Now().Add(-24*time.Hour)).Count(&failedRecent).Error
 	}
 	details := map[string]any{
-		"cron_entries":       m.scheduler.ActiveCount(),
-		"active_schedules":   active,
-		"paused_schedules":   paused,
-		"failed_backups_24h": failedRecent,
+		"cron_entries":          m.scheduler.ActiveCount(),
+		"active_schedules":      active,
+		"paused_schedules":      paused,
+		"unconfirmed_schedules": unconfirmed,
+		"failed_backups_24h":    failedRecent,
 	}
 	if failedRecent > 0 {
 		details["health_warning"] = fmt.Sprintf("近24小时失败备份 %d 次", failedRecent)

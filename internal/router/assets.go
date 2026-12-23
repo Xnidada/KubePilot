@@ -59,3 +59,10 @@ func acceptsGzip(header string) bool {
 	}
 	return false
 }
+
+// The shell points to a specific set of hashed bundles. Never let a browser
+// reuse that document after an upgrade, even for bookmarked detail routes.
+func serveAppEntry(c *gin.Context, path string) {
+	c.Header("Cache-Control", "no-store, max-age=0")
+	c.File(path)
+}

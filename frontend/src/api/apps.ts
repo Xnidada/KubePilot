@@ -23,6 +23,7 @@ export interface ScalePolicy {
   cpu: number
 }
 export interface Volume {
+  uid?: string
   mount: string
   size?: number
   existing?: string
@@ -49,7 +50,7 @@ export interface CatalogItem {
 export interface Options {
   classes: { name: string; default: boolean; reclaim: string; local: boolean }[]
   ingresses: string[]
-  claims: { name: string; size: string; status: string }[]
+  claims: { uid?: string; class?: string; sourceApp?: string; name: string; size: string; status: string }[]
   registries: string[]
   certs: string[]
   warnings: string[] | null
@@ -103,6 +104,7 @@ export interface PodInfo {
   memory?: number
 }
 interface Related {
+  resourceVersion?: string
   name: string
   uid: string
   managed: boolean
@@ -116,10 +118,13 @@ export interface Entry extends Related {
     nodePort: number
     internal: string
     external: string
+    appProtocol?: string
     protocol: string
   }[]
 }
 export interface Domain {
+  backendValid?: boolean
+  resourceVersion?: string
   host: string
   ingress: string
   uid: string
@@ -158,6 +163,7 @@ export interface Check {
   warnings?: string[]
 }
 interface Result {
+  resume?: Record<string, unknown>
   uid?: string
   partial?: boolean
   completed: string[]
@@ -168,7 +174,8 @@ const detail = (t: Target, name: string) => `${base(t)}/detail/${encodeURICompon
 export const catalog = () => get<Reply<CatalogItem[]>>('/appstore/templates')
 export const options = (t: Target) => get<Reply<Options>>(`${base(t)}/options`)
 export const preview = (t: Target, data: Install) => post<Reply<Check>>(`${base(t)}/preview`, data)
-export const deploy = (t: Target, data: Install) => post<Reply<Result>>(`${base(t)}/deploy`, data)
+export const deploy = (t: Target, data: Install & { resume?: Record<string, unknown> }) =>
+  post<Reply<Result>>(`${base(t)}/deploy`, data)
 export const saveCredential = (t: Target, data: Record<string, string>) =>
   post<Reply<{ name: string }>>(`${base(t)}/credentials`, data)
 export const inspect = (t: Target, name: string, signal?: AbortSignal) =>
@@ -176,7 +183,7 @@ export const inspect = (t: Target, name: string, signal?: AbortSignal) =>
 export const update = (t: Target, name: string, data: Update) => put<Reply<Identity>>(detail(t, name), data)
 export const addEntry = (t: Target, name: string, data: Record<string, unknown>) =>
   post<Reply<unknown>>(`${detail(t, name)}/network`, data)
-export const addScale = (t: Target, name: string, data: ScalePolicy & { uid: string }) =>
+export const addScale = (t: Target, name: string, data: ScalePolicy & Identity) =>
   post<Reply<unknown>>(`${detail(t, name)}/scale-policy`, data)
 export const checkDNS = (t: Target, name: string, d: Domain) =>
   get<Reply<{ status: string; ips: string[] }>>(`${detail(t, name)}/dns`, {
@@ -184,3 +191,8 @@ export const checkDNS = (t: Target, name: string, d: Domain) =>
   })
 export const remove = (t: Target, name: string, data: Identity & { confirm: string; related: string[] }) =>
   post<Reply<Result>>(`${detail(t, name)}/remove`, data)
+export const checkReach = (t: Target, name: string, uid: string, serviceUID: string) =>
+  get<Reply<{ status: string; reason?: string; code?: number; address?: string }>>(`${detail(t, name)}/reach`, {
+    params: { uid, serviceUID },
+    timeout: 10000,
+  })

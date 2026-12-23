@@ -1,6 +1,7 @@
 import { get, post, put, del } from './request'
 
 export interface Deployment {
+  uid: string
   status: string
   desired: number
   generation: number
@@ -311,8 +312,8 @@ export const updateDeployment = (clusterId: number, namespace: string, name: str
   return put(`/clusters/${clusterId}/workloads/deployments/${namespace}/${name}`, data)
 }
 
-export const scaleDeployment = (clusterId: number, namespace: string, name: string, replicas: number, generation?: number, confirmStop = false) => {
-  return post(`/clusters/${clusterId}/workloads/deployments/${namespace}/${name}/scale`, { replicas, generation, confirm_stop: confirmStop })
+export const scaleDeployment = (clusterId: number, namespace: string, name: string, replicas: number, generation?: number, confirmStop = false, uid?: string) => {
+  return post(`/clusters/${clusterId}/workloads/deployments/${namespace}/${name}/scale`, { replicas, generation, confirm_stop: confirmStop, uid })
 }
 
 export const deleteDeployment = (clusterId: number, namespace: string, name: string) => {
@@ -323,8 +324,8 @@ export const getDeploymentHistory = (clusterId: number, namespace: string, name:
   return get<{ code: number; data: any }>(`/clusters/${clusterId}/workloads/deployments/${namespace}/${name}/history`)
 }
 
-export const rollbackDeployment = (clusterId: number, namespace: string, name: string, revision: number, from: string) => {
-  return post<{ data: { generation: number } }>(`/clusters/${clusterId}/workloads/deployments/${namespace}/${name}/rollback`, { revision, from })
+export const rollbackDeployment = (clusterId: number, namespace: string, name: string, revision: number, from: string, expected: {uid:string; generation:number}) => {
+  return post<{ data: { generation: number } }>(`/clusters/${clusterId}/workloads/deployments/${namespace}/${name}/rollback`, { revision, from, ...expected })
 }
 
 // Pods

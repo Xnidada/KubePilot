@@ -14,7 +14,16 @@ import {
 import { scaleDeployment } from '../../api/workload'
 import { Environment, paramsFor, errorText, type Scope } from './scope'
 import { related } from './logic'
-import { Ask, CapacityFields, Variables, ScaleFields, choices, required, useOptions } from './Shared'
+import {
+  ClaimNotice,
+  Ask,
+  CapacityFields,
+  Variables,
+  ScaleFields,
+  choices,
+  required,
+  useOptions,
+} from './Shared'
 
 export type Action =
   | 'update'
@@ -44,16 +53,20 @@ export function ChangeDialog({
   action,
   t,
   cluster,
-  app,
+  app: latest,
   refresh,
   close,
 }: PanelProps & { action: Action; close: () => void }) {
+  // Freeze the target while a confirmation dialog is open. Background
+  // polling must not silently approve a newer generation or a replacement.
+  const [app] = useState(latest)
   const nav = useNavigate()
   const [busy, setBusy] = useState(false)
   const [form] = Form.useForm()
   const [problem, fail] = useState('')
   const target = Form.useWatch('container', form) || app.containers[0].name
   const ct = app.containers.find((v) => v.name === target) || app.containers[0]
+  const chosenClaim = Form.useWatch(['storage', 'existing'], form)
   const count = Form.useWatch('replicas', form)
   const [confirm, setConfirm] = useState('')
   const { data, failure, reload } = useOptions(t)
@@ -81,14 +94,29 @@ export function ChangeDialog({
       }
       if (action === 'scale') {
         if (values.replicas === 0 && confirm !== app.name) return
-        await scaleDeployment(t.cluster, t.ns, app.name, values.replicas, app.generation, values.replicas === 0)
+        await scaleDeployment(
+          t.cluster,
+          t.ns,
+          app.name,
+          values.replicas,
+          app.generation,
+          values.replicas === 0,
+          app.uid,
+        )
       } else if (action === 'autoscale') {
-        await addScale(t, app.name, { ...values.scale, uid: app.uid })
+        await addScale(t, app.name, { ...values.scale, ...version })
       } else {
         const req: Update = { ...version, container: target }
         if (action === 'restart') req.restart = true
         if (action === 'capacity') req.resources = values.resources
-        if (action === 'storage') req.storage = values.storage
+        if (action === 'storage' && values.storage) {
+          const selected = data?.claims.find((v) => v.name === values.storage?.existing)
+          if (!selected) {
+            fail('请选择有效的数据卷')
+            return
+          }
+          req.storage = { ...values.storage, uid: selected.uid }
+        }
         if (action === 'update') {
           if (values.image === ct.image && !values.pullSecret) {
             fail('请填写新的镜像版本。若只需重新启动，请使用重启操作。')
@@ -225,9 +253,17 @@ export function ChangeDialog({
         )}
         {action === 'storage' && (
           <>
-            <Form.Item label="空闲卷" name={['storage', 'existing']} rules={required}>
-              <Select options={choices(data?.claims.map((v) => v.name) || [])} />
+            <Form.Item label="项目空间中的数据卷" name={['storage', 'existing']} rules={required}>
+              <Select
+                options={
+                  data?.claims.map((v) => ({
+                    value: v.name,
+                    label: v.name + ' · ' + v.size + ' · ' + (v.status === 'Bound' ? '存储已绑定' : v.status),
+                  })) || []
+                }
+              />
             </Form.Item>
+            <ClaimNotice selected={chosenClaim} data={data} />
             <Form.Item label="容器内目录" name={['storage', 'mount']} rules={required}>
               <Input placeholder="/data" />
             </Form.Item>

@@ -9,7 +9,7 @@ import LogViewer from '../../components/LogViewer'
 import { QuickActions, ChangeDialog, type Action, type PanelProps } from './Actions'
 import { NetworkPanel, Visit } from './Network'
 import { State, Ask, useFeature } from './Shared'
-import { findings } from './logic'
+import { browserPort, website, reachHint, findings } from './logic'
 import { type Scope, paramsFor, errorText } from './scope'
 
 function Instances({ app, t }: PanelProps) {
@@ -107,20 +107,36 @@ function Rollout({ app }: { app: Details }) {
             title: '入口检查',
             description: endpoint ? '已有就绪后端' : app.services?.length ? '等待后端' : '入口待确认',
           },
-          { title: '验证访问', description: '请从实际网络验证' },
+          {
+            title: '验证访问',
+            description:
+              app.domains?.length || app.services?.some((s) => s.ports?.some((p) => p.external))
+                ? '请从实际网络验证'
+                : '查看内部连接说明',
+          },
         ]}
       />
     </section>
   )
 }
 
-function quickLink(app: Details) {
+function quickLink(app: Details, t: Target) {
   const domain = app.domains?.[0]
   if (domain) return <Visit address={`${domain.tls ? 'https' : 'http'}://${domain.host}`} link />
-  const port = app.services?.[0]?.ports?.[0]
+  const service = app.services?.find((s) => s.managed) || app.services?.[0]
+  const port = service?.ports?.[0]
   if (!port) return <span>暂无访问地址</span>
   return port.external ? (
-    <Visit address={port.external} link={port.protocol === 'TCP'} />
+    <Visit
+      key={port.external}
+      address={browserPort(port) ? website(port) : port.external}
+      link={browserPort(port)}
+      managed={
+        service?.managed && service.type === 'NodePort' && !website(port).startsWith('https:')
+          ? { t, name: app.name, uid: app.uid, serviceUID: service.uid }
+          : undefined
+      }
+    />
   ) : (
     <Space wrap>
       <Tag>集群内部</Tag>
@@ -204,7 +220,7 @@ function Panels(props: PanelProps) {
       </div>
       <p className="kp-muted">
         {diagnosed ? '已请求重新检查。' : ''}
-        基础诊断使用实时集群数据，域名解析和实际访问需在“网络与域名”中验证。
+        基础诊断使用实时集群数据。{reachHint(app)}
       </p>
       {issues.map((issue, i) => (
         <Alert
@@ -282,7 +298,7 @@ function Panels(props: PanelProps) {
               <>
                 <div className="kp-summary">
                   <div className="kp-row">
-                    {quickLink(app)}
+                    {quickLink(app, t)}
                     <Button type="link" onClick={() => go('network')}>
                       管理访问
                     </Button>
@@ -388,9 +404,17 @@ function Panels(props: PanelProps) {
                           )[v.type] || v.type,
                       },
                       { title: '目录', render: (_, v) => v.mounts.join('、') || '未挂载' },
-                      { title: '申请容量', dataIndex: 'size' },
-                      { title: '绑定状态', dataIndex: 'status' },
-                      { title: '存储类型', dataIndex: 'class' },
+                      { title: '申请容量', dataIndex: 'size', render: (value: string) => value || '—' },
+                      {
+                        title: '存储绑定',
+                        dataIndex: 'status',
+                        render: (value: string) => (value === 'Bound' ? '已绑定底层卷' : value || '—'),
+                      },
+                      {
+                        title: '存储类型',
+                        dataIndex: 'class',
+                        render: (value: string, v) => value || (v.type === 'PVC' ? '静态或未指定' : '不适用'),
+                      },
                     ]}
                   />
                 ) : (

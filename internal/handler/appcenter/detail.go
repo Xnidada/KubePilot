@@ -1,7 +1,10 @@
 package appcenter
 
 import (
+	"fmt"
+	"maps"
 	"net"
+	"slices"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -87,13 +90,14 @@ func (r *request) detail(c *gin.Context) {
 		volumes = append(volumes, info)
 	}
 	results["volumes"] = volumes
-	if r.can("pods", "view") && r.can("replicasets", "view") {
-		r.instances(d, results, warn)
+	pods, owners, err := r.ownedPods(d)
+	if err == nil {
+		r.instances(d, pods, owners, results)
 	} else {
-		warn("未授权查看实例及所属版本")
+		warn(err.Error())
 	}
 	if r.can("services", "view") {
-		r.entries(d, results, warn)
+		r.entries(d, pods, results, warn)
 	} else {
 		warn("未授权查看访问入口")
 	}
@@ -104,7 +108,7 @@ func (r *request) detail(c *gin.Context) {
 		} else {
 			results["policies"] = []gin.H{}
 			for _, h := range list.Items {
-				if h.Spec.ScaleTargetRef.Kind == "Deployment" && h.Spec.ScaleTargetRef.Name == d.Name {
+				if targets(h.Spec.ScaleTargetRef, d.Name) {
 					results["policies"] = append(results["policies"].([]gin.H), gin.H{"name": h.Name, "uid": h.UID, "min": h.Spec.MinReplicas, "max": h.Spec.MaxReplicas, "managed": belongs(d, &h)})
 				}
 			}
@@ -120,12 +124,14 @@ func (r *request) detail(c *gin.Context) {
 }
 
 // Selectors can overlap. Only include Pods whose owner chain ends at this UID.
-func (r *request) instances(d *apps.Deployment, out gin.H, warn func(string)) {
+func (r *request) ownedPods(d *apps.Deployment) (map[types.UID]*core.Pod, map[types.UID]string, error) {
+	if !r.can("pods", "view") || !r.can("replicasets", "view") {
+		return nil, nil, fmt.Errorf("未授权查看实例及所属版本")
+	}
 	opt := meta.ListOptions{LabelSelector: meta.FormatLabelSelector(d.Spec.Selector)}
 	sets, err := r.client.AppsV1().ReplicaSets(r.ns).List(r.ctx, opt)
 	if err != nil {
-		warn("无法确认应用实例归属")
-		return
+		return nil, nil, fmt.Errorf("无法确认应用实例归属")
 	}
 	owners := map[types.UID]string{}
 	for _, s := range sets.Items {
@@ -135,13 +141,26 @@ func (r *request) instances(d *apps.Deployment, out gin.H, warn func(string)) {
 	}
 	list, err := r.client.CoreV1().Pods(r.ns).List(r.ctx, opt)
 	if err != nil {
-		warn("读取实例失败")
-		return
+		return nil, nil, fmt.Errorf("读取实例失败")
 	}
+	pods := make(map[types.UID]*core.Pod)
+	for i := range list.Items {
+		p := &list.Items[i]
+		if owner := meta.GetControllerOf(p); owner != nil {
+			if _, ok := owners[owner.UID]; ok {
+				pods[p.UID] = p
+			}
+		}
+	}
+	return pods, owners, nil
+}
+
+func (r *request) instances(d *apps.Deployment, pods map[types.UID]*core.Pod, owners map[types.UID]string, out gin.H) {
 	cpu, memory := int64(0), int64(0)
 	measured := 0
 	samples := map[string]capacity{}
 	if r.metrics != nil && r.can("metrics", "view") {
+		opt := meta.ListOptions{LabelSelector: meta.FormatLabelSelector(d.Spec.Selector)}
 		metrics, err := r.metrics.MetricsV1beta1().PodMetricses(r.ns).List(r.ctx, opt)
 		if err == nil {
 			for _, p := range metrics.Items {
@@ -155,16 +174,9 @@ func (r *request) instances(d *apps.Deployment, out gin.H, warn func(string)) {
 		}
 	}
 	items := []gin.H{}
-	for i := range list.Items {
-		p := &list.Items[i]
-		owner := meta.GetControllerOf(p)
-		if owner == nil {
-			continue
-		}
-		rev, ok := owners[owner.UID]
-		if !ok {
-			continue
-		}
+	for _, uid := range slices.Sorted(maps.Keys(pods)) {
+		p := pods[uid]
+		rev := owners[meta.GetControllerOf(p).UID]
 		ready, restarts := 0, int32(0)
 		reason := ""
 		for _, cond := range p.Status.Conditions {
@@ -201,13 +213,54 @@ func (r *request) instances(d *apps.Deployment, out gin.H, warn func(string)) {
 	}
 }
 
-func (r *request) entries(d *apps.Deployment, out gin.H, warn func(string)) {
+// A selector can include other controllers, and dual-stack clusters publish
+// the same Pod in multiple slices. Count each verified, ready Pod once.
+func (r *request) readyBackends(s *core.Service, pods map[types.UID]*core.Pod) (map[types.UID]*core.Pod, error) {
+	if pods == nil {
+		return nil, fmt.Errorf("无法确认应用实例归属")
+	}
+	list, err := r.client.DiscoveryV1().EndpointSlices(r.ns).List(r.ctx, meta.ListOptions{LabelSelector: discovery.LabelServiceName + "=" + s.Name})
+	if err != nil {
+		return nil, err
+	}
+	ready := make(map[types.UID]*core.Pod)
+	for _, sl := range list.Items {
+		if sl.DeletionTimestamp != nil || sl.Labels[discovery.LabelServiceName] != s.Name {
+			continue
+		}
+		if owner := meta.GetControllerOf(&sl); owner != nil && owner.UID != s.UID {
+			continue
+		}
+		for _, ep := range sl.Endpoints {
+			ref := ep.TargetRef
+			if ref == nil || ref.UID == "" || ref.Kind != "Pod" || ref.Namespace != "" && ref.Namespace != r.ns ||
+				len(ep.Addresses) == 0 || !ptr.Deref(ep.Conditions.Ready, true) ||
+				!ptr.Deref(ep.Conditions.Serving, true) || ptr.Deref(ep.Conditions.Terminating, false) {
+				continue
+			}
+			p := pods[ref.UID]
+			if p == nil || p.DeletionTimestamp != nil || p.Status.Phase != core.PodRunning ||
+				ref.Name != "" && ref.Name != p.Name {
+				continue
+			}
+			for _, c := range p.Status.Conditions {
+				if c.Type == core.PodReady && c.Status == core.ConditionTrue {
+					ready[p.UID] = p
+					break
+				}
+			}
+		}
+	}
+	return ready, nil
+}
+
+func (r *request) entries(d *apps.Deployment, pods map[types.UID]*core.Pod, out gin.H, warn func(string)) {
 	svcs, err := r.client.CoreV1().Services(r.ns).List(r.ctx, meta.ListOptions{})
 	if err != nil {
 		warn("访问入口查询失败")
 		return
 	}
-	var node string
+	nodeAddresses := map[string]string{}
 	for i := range svcs.Items {
 		s := &svcs.Items[i]
 		if !matches(d, s) || s.Spec.Type != core.ServiceTypeNodePort || !r.allowed("nodes", "view", "*") {
@@ -226,18 +279,16 @@ func (r *request) entries(d *apps.Deployment, out gin.H, warn func(string)) {
 				}
 				for _, a := range n.Status.Addresses {
 					if a.Type == core.NodeInternalIP && net.ParseIP(a.Address) != nil {
-						node = a.Address
+						nodeAddresses[n.Name] = a.Address
 						break
 					}
-				}
-				if node != "" {
-					break
 				}
 			}
 		}
 		break
 	}
 	names := map[string]bool{}
+	byName := map[string]*core.Service{}
 	services := []gin.H{}
 	for i := range svcs.Items {
 		s := &svcs.Items[i]
@@ -245,20 +296,26 @@ func (r *request) entries(d *apps.Deployment, out gin.H, warn func(string)) {
 			continue
 		}
 		names[s.Name] = true
-		info := gin.H{"name": s.Name, "uid": s.UID, "type": s.Spec.Type, "managed": belongs(d, s)}
-		slices, err := r.client.DiscoveryV1().EndpointSlices(r.ns).List(r.ctx, meta.ListOptions{LabelSelector: discovery.LabelServiceName + "=" + s.Name})
+		byName[s.Name] = s
+		info := gin.H{"name": s.Name, "uid": s.UID, "resourceVersion": s.ResourceVersion, "type": s.Spec.Type, "managed": managedService(d, s)}
+		backends, err := r.readyBackends(s, pods)
 		if err != nil {
 			warn("无法核验 " + s.Name + " 的后端实例")
 		} else {
-			n := 0
-			for _, sl := range slices.Items {
-				for _, ep := range sl.Endpoints {
-					if ptr.Deref(ep.Conditions.Ready, true) && !ptr.Deref(ep.Conditions.Terminating, false) {
-						n++
-					}
+			info["endpoints"] = len(backends)
+		}
+		var node string
+		if s.Spec.Type == core.ServiceTypeNodePort {
+			local := make(map[string]bool)
+			for _, p := range backends {
+				local[p.Spec.NodeName] = true
+			}
+			for _, name := range slices.Sorted(maps.Keys(nodeAddresses)) {
+				if s.Spec.ExternalTrafficPolicy != core.ServiceExternalTrafficPolicyLocal || local[name] {
+					node = nodeAddresses[name]
+					break
 				}
 			}
-			info["endpoints"] = n
 		}
 		var ports []gin.H
 		for _, p := range s.Spec.Ports {
@@ -277,7 +334,7 @@ func (r *request) entries(d *apps.Deployment, out gin.H, warn func(string)) {
 					outside = net.JoinHostPort(host, strconv.Itoa(int(p.Port)))
 				}
 			}
-			ports = append(ports, gin.H{"port": p.Port, "nodePort": p.NodePort, "target": p.TargetPort.String(), "internal": address, "external": outside, "protocol": p.Protocol})
+			ports = append(ports, gin.H{"port": p.Port, "nodePort": p.NodePort, "target": p.TargetPort.String(), "internal": address, "external": outside, "protocol": p.Protocol, "appProtocol": ptr.Deref(p.AppProtocol, "")})
 		}
 		info["ports"] = ports
 		services = append(services, info)
@@ -296,6 +353,10 @@ func (r *request) entries(d *apps.Deployment, out gin.H, warn func(string)) {
 	for i := range items.Items {
 		item := &items.Items[i]
 		for _, host := range ingressHosts(item, names) {
+			valid := ingressPortValid(item, host, byName)
+			if !valid {
+				warn("域名 " + host + " 的目标服务端口已失效，请重新绑定正确的 TCP 端口")
+			}
 			tls := ""
 			for _, t := range item.Spec.TLS {
 				for _, h := range t.Hosts {
@@ -312,7 +373,7 @@ func (r *request) entries(d *apps.Deployment, out gin.H, warn func(string)) {
 					addresses = append(addresses, a.Hostname)
 				}
 			}
-			domains = append(domains, gin.H{"host": host, "ingress": item.Name, "uid": item.UID, "class": item.Spec.IngressClassName, "tls": tls, "managed": belongs(d, item), "addresses": addresses})
+			domains = append(domains, gin.H{"host": host, "ingress": item.Name, "uid": item.UID, "resourceVersion": item.ResourceVersion, "class": item.Spec.IngressClassName, "tls": tls, "managed": managedIngress(d, item), "addresses": addresses, "backendValid": valid})
 		}
 	}
 	out["domains"] = domains

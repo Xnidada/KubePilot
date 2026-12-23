@@ -23,6 +23,20 @@ export interface PVC {
   age: string
 }
 
+export interface PVCReference {
+  kind: string
+  name: string
+  status: string
+  by_name?: boolean
+  mounts: { container: string; path: string; read_only: boolean }[]
+}
+
+export interface PVCUsage {
+  uid: string
+  complete: boolean
+  references: PVCReference[]
+}
+
 export interface StorageClass {
   name: string
   provisioner: string
@@ -102,6 +116,13 @@ export const deletePV = (clusterId: number, name: string) => {
 export const getPVCs = (clusterId: number, namespace?: string) => {
   const params = namespace ? { ns: namespace } : {}
   return get<{ code: number; data: PVC[] }>(`/clusters/${clusterId}/workloads/pvcs`, { params })
+}
+
+export const getPVCUsage = (clusterId: number, namespace: string, name: string, signal?: AbortSignal) => {
+  return get<{ code: number; data: PVCUsage }>(
+    `/clusters/${clusterId}/workloads/pvcs/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/usage`,
+    { signal },
+  )
 }
 
 export const createPVC = (clusterId: number, data: CreatePVCRequest) => {

@@ -338,6 +338,7 @@ func Setup(cfg *config.Config, cacheInstance cache.Cache, modReg *module.Registr
 				workloads.GET("/pvcs", workloadHandler.ListPVCs)
 				workloads.POST("/pvcs", workloadHandler.CreatePVC)
 				workloads.GET("/pvcs/:ns/:name", workloadHandler.GetPVC)
+				workloads.GET("/pvcs/:ns/:name/usage", workloadHandler.GetPVCUsage)
 				workloads.PUT("/pvcs/:ns/:name", workloadHandler.UpdatePVC)
 				workloads.DELETE("/pvcs/:ns/:name", workloadHandler.DeletePVC)
 
@@ -568,7 +569,7 @@ func Setup(cfg *config.Config, cacheInstance cache.Cache, modReg *module.Registr
 			c.JSON(404, gin.H{"code": 404, "message": "API not found"})
 			return
 		}
-		c.File("./web/index.html")
+		serveAppEntry(c, "./web/index.html")
 	})
 
 	return r

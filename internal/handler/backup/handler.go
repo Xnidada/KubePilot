@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"strings"
 	"time"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/kubepilot/kubepilot/internal/model"
 	"github.com/kubepilot/kubepilot/internal/pkg/response"
 	"gorm.io/gorm"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // Handler 备份处理器
@@ -38,9 +38,13 @@ func (h *Handler) SetScheduler(scheduler *Scheduler) {
 
 // ListBackupSchedules 获取备份计划列表
 func (h *Handler) ListBackupSchedules(c *gin.Context) {
+	q := h.listQuery(c, false)
+	if q == nil {
+		return
+	}
 	var schedules []model.BackupSchedule
-	if err := h.db.Preload("Cluster").Order("created_at DESC").Find(&schedules).Error; err != nil {
-		response.InternalError(c, err.Error())
+	if err := q.Find(&schedules).Error; err != nil {
+		response.InternalError(c, "获取备份计划失败")
 		return
 	}
 	response.Success(c, schedules)
@@ -92,9 +96,11 @@ func (h *Handler) CreateBackupSchedule(c *gin.Context) {
 		Status:          "active",
 		VeleroConfirmed: true,
 	}
-
+	if !h.allowSchedule(c, schedule) {
+		return
+	}
 	if err := h.db.Create(&schedule).Error; err != nil {
-		response.InternalError(c, err.Error())
+		response.InternalError(c, "创建备份计划失败")
 		return
 	}
 
@@ -109,11 +115,35 @@ func (h *Handler) CreateBackupSchedule(c *gin.Context) {
 	response.Created(c, schedule)
 }
 
+func needsConfirmation(s model.BackupSchedule) bool {
+	return !s.VeleroConfirmed || s.Status == "unconfirmed"
+}
+
+func inactiveStatus(s model.BackupSchedule) string {
+	if needsConfirmation(s) {
+		return "unconfirmed"
+	}
+	return "paused"
+}
+
+func (h *Handler) allowSchedule(c *gin.Context, s model.BackupSchedule) bool {
+	if strings.TrimSpace(s.Schedule) == "" || ValidateCron(s.Schedule) != nil {
+		response.BadRequest(c, "请先修正备份时间表达式")
+		return false
+	}
+	record := &model.BackupRecord{Namespaces: s.Namespaces, Resources: s.Resources}
+	if _, err := backupSpec(record, s.TTL, s.StorageLocation); err != nil {
+		response.BadRequest(c, err.Error())
+		return false
+	}
+	return middleware.AllowProductionWrite(c, h.db, s.ClusterID)
+}
+
 // DeleteBackupSchedule 删除备份计划
 func (h *Handler) DeleteBackupSchedule(c *gin.Context) {
 	id := c.Param("id")
 	var schedule model.BackupSchedule
-	if err := h.db.First(&schedule, id).Error; err != nil {
+	if err := h.db.First(&schedule, "id = ?", id).Error; err != nil {
 		response.NotFound(c, "schedule not found")
 		return
 	}
@@ -134,7 +164,7 @@ func (h *Handler) DeleteBackupSchedule(c *gin.Context) {
 func (h *Handler) UpdateBackupSchedule(c *gin.Context) {
 	id := c.Param("id")
 	var schedule model.BackupSchedule
-	if err := h.db.First(&schedule, id).Error; err != nil {
+	if err := h.db.First(&schedule, "id = ?", id).Error; err != nil {
 		response.NotFound(c, "schedule not found")
 		return
 	}
@@ -148,7 +178,7 @@ func (h *Handler) UpdateBackupSchedule(c *gin.Context) {
 		Resources       *[]string `json:"resources"`
 		Schedule        *string   `json:"schedule"`
 		TTL             string    `json:"ttl"`
-		StorageLocation string    `json:"storage_location"`
+		StorageLocation *string   `json:"storage_location"`
 		Status          *string   `json:"status"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -157,22 +187,31 @@ func (h *Handler) UpdateBackupSchedule(c *gin.Context) {
 	}
 
 	updates := map[string]interface{}{}
+	next := schedule
 	if req.Name != "" {
 		updates["name"] = req.Name
 	}
 	if req.Namespaces != nil {
+		if !validNamespaces(*req.Namespaces, nil) {
+			response.BadRequest(c, "请核对命名空间，不能包含空项或通配符")
+			return
+		}
 		b, _ := json.Marshal(*req.Namespaces)
-		updates["namespaces"] = string(b)
+		next.Namespaces = string(b)
+		updates["namespaces"] = next.Namespaces
 	}
 	if req.Resources != nil {
 		b, _ := json.Marshal(*req.Resources)
-		updates["resources"] = string(b)
+		next.Resources = string(b)
+		updates["resources"] = next.Resources
 	}
 	if req.TTL != "" {
+		next.TTL = req.TTL
 		updates["ttl"] = req.TTL
 	}
-	if req.StorageLocation != "" {
-		updates["storage_location"] = req.StorageLocation
+	if req.StorageLocation != nil {
+		next.StorageLocation = *req.StorageLocation
+		updates["storage_location"] = next.StorageLocation
 	}
 	if req.Status != nil {
 		st := strings.TrimSpace(*req.Status)
@@ -180,30 +219,44 @@ func (h *Handler) UpdateBackupSchedule(c *gin.Context) {
 			response.BadRequest(c, "status must be active or paused")
 			return
 		}
-		if st == "active" && !schedule.VeleroConfirmed {
+		if needsConfirmation(schedule) {
 			response.BadRequest(c, "旧备份计划需要先确认启用 Velero")
 			return
 		}
-		updates["status"] = st
+		next.Status = st
+		updates["status"] = next.Status
 	}
 	if req.Schedule != nil {
 		if err := ValidateCron(*req.Schedule); err != nil {
 			response.BadRequest(c, "invalid cron schedule: "+err.Error())
 			return
 		}
-		updates["schedule"] = *req.Schedule
+		next.Schedule = *req.Schedule
+		updates["schedule"] = next.Schedule
 		if strings.TrimSpace(*req.Schedule) == "" {
-			// Clearing cron also pauses the schedule.
-			updates["status"] = "paused"
+			next.Status = inactiveStatus(schedule)
+			updates["status"] = next.Status
 		}
+	}
+	if needsConfirmation(schedule) {
+		next.Status = "unconfirmed"
+		updates["status"] = next.Status
+	}
+	if next.Status == "active" && !h.allowSchedule(c, next) {
+		return
 	}
 
 	if len(updates) == 0 {
 		response.Success(c, schedule)
 		return
 	}
-	if err := h.db.Model(&schedule).Updates(updates).Error; err != nil {
-		response.InternalError(c, err.Error())
+	result := h.db.Model(&schedule).Where("updated_at = ?", schedule.UpdatedAt).Updates(updates)
+	if result.Error != nil {
+		response.InternalError(c, "更新备份计划失败")
+		return
+	}
+	if result.RowsAffected != 1 {
+		response.Error(c, 409, "备份计划已变更，请刷新后重试")
 		return
 	}
 	if err := h.db.First(&schedule, schedule.ID).Error; err != nil {
@@ -223,14 +276,14 @@ func (h *Handler) UpdateBackupSchedule(c *gin.Context) {
 func (h *Handler) PauseBackupSchedule(c *gin.Context) {
 	id := c.Param("id")
 	var schedule model.BackupSchedule
-	if err := h.db.First(&schedule, id).Error; err != nil {
+	if err := h.db.First(&schedule, "id = ?", id).Error; err != nil {
 		response.NotFound(c, "schedule not found")
 		return
 	}
 	if !authz.EnsureScope(c, "backups", "create", schedule.ClusterID, "*") {
 		return
 	}
-	if err := h.db.Model(&schedule).Update("status", "paused").Error; err != nil {
+	if err := h.db.Model(&schedule).Update("status", inactiveStatus(schedule)).Error; err != nil {
 		response.InternalError(c, err.Error())
 		return
 	}
@@ -248,32 +301,38 @@ func (h *Handler) PauseBackupSchedule(c *gin.Context) {
 func (h *Handler) ResumeBackupSchedule(c *gin.Context) {
 	id := c.Param("id")
 	var schedule model.BackupSchedule
-	if err := h.db.First(&schedule, id).Error; err != nil {
+	if err := h.db.First(&schedule, "id = ?", id).Error; err != nil {
 		response.NotFound(c, "schedule not found")
 		return
 	}
 	if !authz.EnsureScope(c, "backups", "create", schedule.ClusterID, "*") {
 		return
 	}
-	if strings.TrimSpace(schedule.Schedule) == "" {
-		response.BadRequest(c, "cannot resume: cron schedule is empty")
-		return
-	}
-	if !schedule.VeleroConfirmed {
+	if needsConfirmation(schedule) {
 		var input struct {
-			Confirm bool `json:"confirm_velero"`
+			Confirm   bool       `json:"confirm_velero"`
+			UpdatedAt *time.Time `json:"updated_at"`
 		}
 		if c.ShouldBindJSON(&input) != nil || !input.Confirm {
 			response.BadRequest(c, "请确认允许将数据写入 Velero 存储")
 			return
 		}
+		if input.UpdatedAt != nil && !input.UpdatedAt.Equal(schedule.UpdatedAt) {
+			response.Error(c, 409, "备份范围或计划已变更，请刷新后重新确认")
+			return
+		}
 	}
-	if err := ValidateCron(schedule.Schedule); err != nil {
-		response.BadRequest(c, "请先修正备份时间表达式")
+	if !h.allowSchedule(c, schedule) {
 		return
 	}
-	if err := h.db.Model(&schedule).Updates(map[string]any{"status": "active", "velero_confirmed": true}).Error; err != nil {
-		response.InternalError(c, err.Error())
+	result := h.db.Model(&schedule).Where("updated_at = ?", schedule.UpdatedAt).
+		Updates(map[string]any{"status": "active", "velero_confirmed": true})
+	if result.Error != nil {
+		response.InternalError(c, "启用备份计划失败")
+		return
+	}
+	if result.RowsAffected != 1 {
+		response.Error(c, 409, "备份计划已变更，请刷新后重新确认")
 		return
 	}
 	if err := h.db.First(&schedule, schedule.ID).Error; err != nil {
@@ -293,7 +352,7 @@ func (h *Handler) ResumeBackupSchedule(c *gin.Context) {
 func (h *Handler) ClearBackupCron(c *gin.Context) {
 	id := c.Param("id")
 	var schedule model.BackupSchedule
-	if err := h.db.First(&schedule, id).Error; err != nil {
+	if err := h.db.First(&schedule, "id = ?", id).Error; err != nil {
 		response.NotFound(c, "schedule not found")
 		return
 	}
@@ -302,7 +361,7 @@ func (h *Handler) ClearBackupCron(c *gin.Context) {
 	}
 	if err := h.db.Model(&schedule).Updates(map[string]interface{}{
 		"schedule": "",
-		"status":   "paused",
+		"status":   inactiveStatus(schedule),
 	}).Error; err != nil {
 		response.InternalError(c, err.Error())
 		return
@@ -320,11 +379,12 @@ func (h *Handler) ClearBackupCron(c *gin.Context) {
 // CreateBackup 创建手动备份
 func (h *Handler) CreateBackup(c *gin.Context) {
 	var req struct {
-		ClusterID  uint     `json:"cluster_id" binding:"required"`
-		BackupName string   `json:"backup_name" binding:"required"`
-		Namespaces []string `json:"namespaces"`
-		Resources  []string `json:"resources"`
-		TTL        string   `json:"ttl"`
+		ClusterID        uint     `json:"cluster_id" binding:"required"`
+		BackupName       string   `json:"backup_name" binding:"required"`
+		Namespaces       []string `json:"namespaces"`
+		ProjectNamespace *string  `json:"project_namespace"`
+		Resources        []string `json:"resources"`
+		TTL              string   `json:"ttl"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request: "+err.Error())
@@ -336,6 +396,10 @@ func (h *Handler) CreateBackup(c *gin.Context) {
 
 	if req.TTL == "" {
 		req.TTL = "720h"
+	}
+	if !validNamespaces(req.Namespaces, req.ProjectNamespace) {
+		response.BadRequest(c, "请核对项目空间，不能包含空项、通配符或其他空间")
+		return
 	}
 	if len(validation.IsDNS1123Label(req.BackupName)) != 0 {
 		response.BadRequest(c, "备份名称限小写字母、数字和短横线，最多 63 个字符")
@@ -367,23 +431,25 @@ func (h *Handler) CreateBackup(c *gin.Context) {
 	}
 
 	if err := h.db.Create(&record).Error; err != nil {
-		response.InternalError(c, err.Error())
+		response.InternalError(c, "无法保存备份记录")
 		return
 	}
 
-	// 异步执行备份
-	h.executeBackup(c.Request.Context(), &record, req.TTL, "")
-	if record.Status == "failed" {
-		response.Error(c, 409, "Velero 未接受备份，请检查同名备份、存储配置和权限")
+	if err := h.executeBackup(c.Request.Context(), &record, req.TTL, ""); err != nil {
+		response.InternalError(c, "无法保存提交状态，请先到 Velero 核对，避免重复提交")
+		return
+	}
+	if record.Status == "failed" || record.VeleroUID == "" {
+		response.Error(c, 409, "未能确认 Velero 已接受备份，请核对同名备份、存储配置和权限")
 		return
 	}
 
-	response.Created(c, record)
+	response.Created(c, backupView{BackupRecord: record, Submitted: true})
 }
 
 // RunScheduledBackup creates a backup record from a schedule and executes it.
 func (h *Handler) RunScheduledBackup(schedule *model.BackupSchedule) {
-	if !schedule.VeleroConfirmed || schedule.Status != "active" {
+	if needsConfirmation(*schedule) || schedule.Status != "active" || strings.TrimSpace(schedule.Schedule) == "" {
 		return
 	}
 	if blocked, err := model.ProductionWriteBlocked(h.db, schedule.ClusterID); err != nil || blocked {
@@ -403,31 +469,48 @@ func (h *Handler) RunScheduledBackup(schedule *model.BackupSchedule) {
 	if err := h.db.Create(&record).Error; err != nil {
 		return
 	}
-	h.executeBackup(context.Background(), &record, schedule.TTL, schedule.StorageLocation)
+	if err := h.executeBackup(context.Background(), &record, schedule.TTL, schedule.StorageLocation); err != nil ||
+		record.Status == "failed" || record.VeleroUID == "" {
+		return
+	}
+	// A cron trigger is not a submission. Only a persisted UID confirms one.
+	h.db.Model(schedule).UpdateColumn("last_backup", time.Now())
 }
 
 // ListBackupRecords 获取备份记录列表
 func (h *Handler) ListBackupRecords(c *gin.Context) {
-	var records []model.BackupRecord
-	if err := h.db.Preload("Cluster").Preload("Schedule").Order("created_at DESC").Limit(100).Find(&records).Error; err != nil {
-		response.InternalError(c, err.Error())
+	q := h.listQuery(c, false)
+	if q == nil {
 		return
 	}
-	response.Success(c, records)
+	var records []model.BackupRecord
+	if err := q.Limit(100).Find(&records).Error; err != nil {
+		response.InternalError(c, "获取备份记录失败")
+		return
+	}
+	views := make([]backupView, 0, len(records))
+	for _, record := range records {
+		views = append(views, backupView{BackupRecord: record, Submitted: record.VeleroUID != ""})
+	}
+	response.Success(c, views)
 }
 
 // GetBackupRecord 获取备份记录详情
 func (h *Handler) GetBackupRecord(c *gin.Context) {
 	id := c.Param("id")
 	var record model.BackupRecord
-	if err := h.db.Preload("Cluster").Preload("Schedule").First(&record, id).Error; err != nil {
+	if err := h.db.Preload("Cluster", clusterSummary).First(&record, "id = ?", id).Error; err != nil {
 		response.NotFound(c, "backup not found")
 		return
 	}
 	if !authz.EnsureScope(c, "backups", "view", record.ClusterID, "*") {
 		return
 	}
-	response.Success(c, record)
+	response.Success(c, backupView{
+		BackupRecord: record,
+		Submitted:    record.VeleroUID != "",
+		Check:        checkBackup(c.Request.Context(), record),
+	})
 }
 
 // CreateRestore 创建恢复
@@ -453,11 +536,15 @@ func (h *Handler) CreateRestore(c *gin.Context) {
 	if !authz.EnsureScope(c, "backups", "execute", req.ClusterID, "*") {
 		return
 	}
+	if !validNamespaces(req.Namespaces, nil) {
+		response.BadRequest(c, "请核对恢复范围，不能包含空项或通配符")
+		return
+	}
 	if !middleware.AllowProductionWrite(c, h.db, req.ClusterID) {
 		return
 	}
 
-	if backup.Status != "completed" || backup.Phase != "Completed" || backup.VeleroUID == "" || backup.ClusterID != req.ClusterID {
+	if backup.Status != "completed" || backup.Phase != "Completed" || backup.Errors != 0 || backup.VeleroUID == "" || backup.ClusterID != req.ClusterID {
 		response.BadRequest(c, "仅可恢复同一集群中经过 Velero 核验的完整备份")
 		return
 	}
@@ -479,7 +566,7 @@ func (h *Handler) CreateRestore(c *gin.Context) {
 	}
 
 	if err := h.db.Create(&restore).Error; err != nil {
-		response.InternalError(c, err.Error())
+		response.InternalError(c, "无法保存恢复记录")
 		return
 	}
 
@@ -491,7 +578,8 @@ func (h *Handler) CreateRestore(c *gin.Context) {
 	restore.Status, restore.Phase, restore.VeleroUID = "in_progress", "Submitted", uid
 	if err != nil {
 		restore.Status, restore.Phase, restore.Errors = "failed", "SubmitFailed", 1
-		restore.CompletedAt = &now
+		finished := time.Now()
+		restore.CompletedAt = &finished
 	}
 	if h.db.Save(&restore).Error != nil {
 		response.InternalError(c, "无法保存恢复状态，请在 Velero 中核对")
@@ -501,15 +589,23 @@ func (h *Handler) CreateRestore(c *gin.Context) {
 		response.Error(c, 409, "Velero 未接受恢复，请检查目标集群和备份")
 		return
 	}
-	response.Created(c, restore)
+	response.Created(c, restoreView{RestoreRecord: restore, Submitted: true})
 }
 
 // ListRestoreRecords 获取恢复记录列表
 func (h *Handler) ListRestoreRecords(c *gin.Context) {
-	var records []model.RestoreRecord
-	if err := h.db.Preload("Backup").Preload("Cluster").Order("created_at DESC").Limit(100).Find(&records).Error; err != nil {
-		response.InternalError(c, err.Error())
+	q := h.listQuery(c, true)
+	if q == nil {
 		return
 	}
-	response.Success(c, records)
+	var records []model.RestoreRecord
+	if err := q.Preload("Backup").Limit(100).Find(&records).Error; err != nil {
+		response.InternalError(c, "获取恢复记录失败")
+		return
+	}
+	views := make([]restoreView, 0, len(records))
+	for _, record := range records {
+		views = append(views, restoreView{RestoreRecord: record, Submitted: record.VeleroUID != ""})
+	}
+	response.Success(c, views)
 }

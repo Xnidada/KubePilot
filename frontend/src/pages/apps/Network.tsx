@@ -14,13 +14,22 @@ import {
   message,
 } from 'antd'
 import { ExportOutlined, SafetyCertificateOutlined } from '@ant-design/icons'
-import { addEntry, checkDNS, type Domain, type Entry, type Target } from '../../api/apps'
+import { addEntry, checkDNS, checkReach, type Domain, type Entry, type Target } from '../../api/apps'
 import { useAuthStore } from '../../stores/auth'
 import { Environment, errorText } from './scope'
+import { browserPort, website, reachHint } from './logic'
 import { DomainFields, required, useOptions } from './Shared'
 import type { PanelProps } from './Actions'
 
-export function Visit({ address, link = false }: { address: string; link?: boolean }) {
+export function Visit({
+  address,
+  link = false,
+  managed,
+}: {
+  address: string
+  link?: boolean
+  managed?: { t: Target; name: string; uid: string; serviceUID: string }
+}) {
   const [result, set] = useState('')
   const [busy, setBusy] = useState(false)
   const url = address.includes('://') ? address : 'http://' + address
@@ -29,7 +38,18 @@ export function Visit({ address, link = false }: { address: string; link?: boole
     const cancel = new AbortController()
     const timer = window.setTimeout(() => cancel.abort(), 6000)
     try {
-      // Use the operator's network, not a server-side proxy. Do not include
+      if (managed) {
+        const { data } = await checkReach(managed.t, managed.name, managed.uid, managed.serviceUID)
+        if (data.status === 'responded') {
+          const message =
+            data.code && data.code >= 200 && data.code < 400
+              ? '入口已响应。请点击“打开”核实当前浏览器的访问效果。'
+              : '已收到响应，请检查应用的首页路径、登录权限和状态码。'
+          set('平台访问 ' + data.address + ' 收到 HTTP ' + data.code + '，' + message)
+        } else set((data.reason || '未能自动核实') + '。请点击“打开”从当前浏览器核对。')
+        return
+      }
+      // For external domains, only check from the operator's browser. Omit
       // platform credentials and do not follow redirects to another target.
       const res = await fetch(url, {
         method: 'HEAD',
@@ -45,8 +65,14 @@ export function Visit({ address, link = false }: { address: string; link?: boole
           ? '浏览器收到响应，跨域限制下无法核实状态码。请打开页面确认业务。'
           : `HTTP ${res.status}，请核对业务内容。`,
       )
-    } catch {
-      set('当前浏览器未能确认连通，请检查网络、防火墙、HTTPS 和浏览器跨域限制。')
+    } catch (error) {
+      if (managed) {
+        set(errorText(error) + '。请点击“打开”手动确认。')
+        return
+      }
+      set(
+        '自动检查未能确认响应，可能受到浏览器跨域或网络策略限制。请点击“打开”手动核对，不要据此判断应用已中断。',
+      )
     } finally {
       clearTimeout(timer)
       setBusy(false)
@@ -88,6 +114,9 @@ function DNS({ domain, t, name }: { domain: Domain; t: Target; name: string }) {
   const [busy, setBusy] = useState(false)
   return (
     <div>
+      {domain.backendValid === false && (
+        <Alert type="error" message="域名的目标端口已失效，请重新选择对应服务的端口。" />
+      )}
       <Visit address={`${domain.tls ? 'https' : 'http'}://${domain.host}`} link />
       <Space wrap>
         <span>入口地址 {domain.addresses.join('、') || '暂未报告'}</span>
@@ -123,7 +152,7 @@ function DNS({ domain, t, name }: { domain: Domain; t: Target; name: string }) {
 }
 
 function EntryDialog({
-  app,
+  app: latest,
   t,
   cluster,
   refresh,
@@ -132,18 +161,22 @@ function EntryDialog({
   domain,
   bind,
 }: PanelProps & { close: () => void; service?: Entry; domain?: Domain; bind: boolean }) {
+  const [app] = useState(latest)
   const { data, failure, reload } = useOptions(t)
   const [form] = Form.useForm()
   const [busy, setBusy] = useState(false)
   const [problem, fail] = useState('')
   const title = bind ? (domain ? '更新域名或证书' : '绑定网站域名') : service ? '调整访问范围' : '添加访问入口'
   const options = (app.services || []).flatMap((s) =>
-    s.ports.map((p) => ({ label: `${s.name} · ${p.port}`, value: s.name + '/' + p.port })),
+    (s.ports || [])
+      .filter(browserPort)
+      .map((p) => ({ label: `${s.name} · ${p.port}`, value: s.name + '/' + p.port })),
   )
   const submit = async (v: Record<string, string>) => {
     setBusy(true)
     fail('')
     const [svc, port] = (v.backend || '').split('/')
+    const selected = app.services?.find((entry) => entry.name === svc)
     try {
       await addEntry(
         t,
@@ -151,6 +184,10 @@ function EntryDialog({
         bind
           ? {
               uid: app.uid,
+              generation: app.generation,
+              serviceUID: selected?.uid,
+              serviceVersion: selected?.resourceVersion,
+              ingressVersion: domain?.resourceVersion,
               service: svc,
               port: Number(port),
               domain: v.domain,
@@ -158,7 +195,14 @@ function EntryDialog({
               tls: v.tls,
               replace: domain?.uid,
             }
-          : { uid: app.uid, access: v.access, port: Number(v.port), switchUID: service?.uid },
+          : {
+              uid: app.uid,
+              generation: app.generation,
+              serviceVersion: service?.resourceVersion,
+              access: v.access,
+              port: Number(v.port),
+              switchUID: service?.uid,
+            },
       )
       message.info('已提交入口配置，请核对地址和就绪状态')
       close()
@@ -248,7 +292,9 @@ export function NetworkPanel(props: PanelProps) {
   const { app } = props
   const can = useAuthStore((s) => s.hasPermission)
   const [dialog, show] = useState<{ bind: boolean; service?: Entry; domain?: Domain }>()
-  const internal = ['redis', 'prometheus', 'minio', 'postgres', 'mysql', 'mongo'].includes(app.template || '')
+  const internal =
+    ['redis', 'prometheus', 'minio', 'postgres', 'mysql', 'mongo'].includes(app.template || '') ||
+    (!!app.services?.length && !app.services.some((s) => s.ports?.some(browserPort)))
   const owned = app.domains?.find((d) => d.managed)
   return (
     <>
@@ -259,6 +305,7 @@ export function NetworkPanel(props: PanelProps) {
             <Button onClick={() => show({ bind: false })}>添加访问入口</Button>
           )}
         </div>
+        <Alert type="info" showIcon message={reachHint(app)} />
         {!app.services?.length && (
           <p>
             {app.services ? '没有匹配的服务，检查访问入口或创建新的服务。' : '无法核实入口，请检查读取权限。'}
@@ -270,11 +317,21 @@ export function NetworkPanel(props: PanelProps) {
               <Space wrap>
                 <strong>{s.name}</strong>
                 <Tag>{s.type}</Tag>
-                <Tag color={s.endpoints === undefined ? 'default' : s.endpoints ? 'success' : 'error'}>
+                <Tag
+                  color={
+                    s.endpoints === undefined
+                      ? 'default'
+                      : s.endpoints
+                        ? 'success'
+                        : app.status === 'Updating'
+                          ? 'processing'
+                          : 'error'
+                  }
+                >
                   就绪后端 {s.endpoints ?? '未知'}
                 </Tag>
               </Space>
-              {s.managed && s.ports.length === 1 && !internal && can('services', 'edit') && (
+              {s.managed && s.ports?.length === 1 && !internal && can('services', 'edit') && (
                 <Button onClick={() => show({ bind: false, service: s })}>调整访问范围</Button>
               )}
             </div>
@@ -287,7 +344,16 @@ export function NetworkPanel(props: PanelProps) {
                 {p.external ? (
                   <>
                     <p className="kp-muted">集群外地址（访问范围取决于网络设置）</p>
-                    <Visit address={p.external} link={!internal && p.protocol === 'TCP'} />
+                    <Visit
+                      key={p.external}
+                      address={browserPort(p) ? website(p) : p.external}
+                      link={!internal && browserPort(p)}
+                      managed={
+                        s.managed && s.type === 'NodePort' && !website(p).startsWith('https:')
+                          ? { t: props.t, name: app.name, uid: app.uid, serviceUID: s.uid }
+                          : undefined
+                      }
+                    />
                   </>
                 ) : p.nodePort > 0 ? (
                   <p>节点端口 {p.nodePort}，请联系管理员获取可用节点地址。</p>

@@ -83,3 +83,18 @@ func TestServeAssets(t *testing.T) {
 		}
 	}
 }
+func TestAppEntryCannotOutliveDeployment(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.html")
+	if err := os.WriteFile(path, []byte("entry"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := gin.New()
+	r.NoRoute(func(c *gin.Context) { serveAppEntry(c, path) })
+	for _, url := range []string{"/", "/appstore", "/apps/detail/web?cluster=1&ns=test"} {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest("GET", url, nil))
+		if !strings.Contains(rec.Header().Get("Cache-Control"), "no-store") || rec.Code != 200 || rec.Body.String() != "entry" {
+			t.Fatalf("stale entry risk for %q: %d, %v", url, rec.Code, rec.Header())
+		}
+	}
+}

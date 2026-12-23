@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strconv"
@@ -48,7 +49,7 @@ func TestApplicationLifecycleOnCluster(t *testing.T) {
 	if err != nil || string(space.UID) != uid || space.Labels["kubepilot.io/purpose"] != "acceptance" {
 		t.Fatal("test namespace not verified")
 	}
-	const name = "kp-lifecycle"
+	name := "kp-lifecycle-" + time.Now().UTC().Format("150405")
 	if _, err = k.AppsV1().Deployments(ns).Get(ctx, name, meta.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatal("requires a fresh application name")
 	}
@@ -91,12 +92,12 @@ func TestApplicationLifecycleOnCluster(t *testing.T) {
 			t.Fatal("namespace test operation failed", args[0], err)
 		}
 	}
-	kubectl("exec", "deployment/"+name, "--", "sh", "-ec", "set -C; printf 'kp-verified' > /usr/share/nginx/html/kp-accept.txt")
+	kubectl("exec", "deployment/"+name, "--", "sh", "-ec", "set -C; printf 'kp-verified' > /usr/share/nginx/html/index.html")
 	svc, err := k.CoreV1().Services(ns).Get(ctx, name, meta.GetOptions{})
 	if err != nil || svc.Spec.Ports[0].NodePort == 0 {
 		t.Fatal("no NodePort")
 	}
-	url := "http://" + net.JoinHostPort(ip.String(), strconv.Itoa(int(svc.Spec.Ports[0].NodePort))) + "/kp-accept.txt"
+	url := "http://" + net.JoinHostPort(ip.String(), strconv.Itoa(int(svc.Spec.Ports[0].NodePort))) + "/index.html"
 	probe := func() {
 		t.Helper()
 		client := http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -127,7 +128,18 @@ func TestApplicationLifecycleOnCluster(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil || len(data.Data.Services) != 1 || len(data.Data.Pods) != 1 || strings.Contains(w.Body.String(), "temporary") {
 		t.Fatal("incomplete application detail or unmasked value")
 	}
-	t.Log("ready pod and service discovered; marker HTTP 200; no plaintext secret in detail")
+	if data.Data.Services[0].Endpoints != 1 {
+		t.Fatal("wrong count of verified endpoints")
+	}
+	w = httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "/?uid="+v.UID+"&serviceUID="+string(svc.UID), nil)
+	r.reach(c)
+	var result struct{ Data struct{ Code int } }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Data.Code != 200 {
+		t.Fatal("platform verification failed", w.Body)
+	}
+	t.Log("ready pod and service discovered; marker HTTP 200; platform verification HTTP 200; no plaintext secret in detail")
 	if w := call(r.change, gin.H{"uid": v.UID, "generation": v.Generation, "image": "nginx:alpine", "container": name}); w.Code != 200 {
 		t.Fatal(w.Body)
 	}

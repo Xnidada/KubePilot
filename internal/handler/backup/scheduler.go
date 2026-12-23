@@ -114,7 +114,7 @@ func (s *Scheduler) Stop() {
 
 // Sync registers or unregisters a schedule based on status and cron expression.
 func (s *Scheduler) Sync(schedule model.BackupSchedule) error {
-	if schedule.Status != "active" || strings.TrimSpace(schedule.Schedule) == "" {
+	if !schedule.VeleroConfirmed || schedule.Status != "active" || strings.TrimSpace(schedule.Schedule) == "" {
 		s.Remove(schedule.ID)
 		return nil
 	}
@@ -122,7 +122,7 @@ func (s *Scheduler) Sync(schedule model.BackupSchedule) error {
 }
 
 func (s *Scheduler) Add(schedule model.BackupSchedule) error {
-	if schedule.Status != "" && schedule.Status != "active" {
+	if !schedule.VeleroConfirmed || schedule.Status != "active" {
 		s.Remove(schedule.ID)
 		return nil
 	}
@@ -186,12 +186,8 @@ func (s *Scheduler) trigger(scheduleID uint) {
 	}
 	s.logger.Info("running scheduled backup",
 		zap.Uint("id", schedule.ID),
-		zap.String("name", schedule.Name),
 	)
 	s.runner.RunScheduledBackup(&schedule)
-
-	now := time.Now()
-	_ = s.db.Model(&schedule).Update("last_backup", now).Error
 }
 
 // ActiveCount returns how many cron entries are currently registered.

@@ -32,6 +32,7 @@ type storage struct {
 	Size     int64  `json:"size"`
 	Class    string `json:"class"`
 	Existing string `json:"existing"`
+	UID      string `json:"uid,omitempty"`
 }
 type scalePolicy struct {
 	Min int32 `json:"min"`
@@ -123,9 +124,51 @@ func checkEnv(inputs []envInput) error {
 	return nil
 }
 
+// Check only submitted changes during an update. Existing credentials remain
+// references and never need to be read back into the form.
+func checkTemplateInputs(t *Template, env []envInput, creating bool) error {
+	for _, field := range t.Inputs {
+		found := false
+		for _, e := range env {
+			if e.Name != field.Name {
+				continue
+			}
+			found = true
+			if e.Remove || strings.TrimSpace(e.Value) == "" {
+				return fmt.Errorf("%s是该模板的必填项", field.Label)
+			}
+			if field.Secret && (!e.Secret || len(e.Value) < 8) {
+				return fmt.Errorf("%s至少 8 位，请作为敏感变量保存", field.Label)
+			}
+			if t.ID == "mysql" && e.Name == "MYSQL_USER" && e.Value == "root" {
+				return fmt.Errorf("MySQL 应用用户不能是 root，请为应用创建独立账号")
+			}
+			if t.ID == "minio" && e.Name == "MINIO_ROOT_USER" && len(e.Value) < 3 {
+				return fmt.Errorf("MinIO 管理员名称至少 3 位")
+			}
+		}
+		if creating && !found {
+			return fmt.Errorf("请填写%s", field.Label)
+		}
+	}
+	return nil
+}
+
+// Keep new database directories clear of filesystem metadata such as
+// lost+found. On reinstall only opt in claims created with this layout.
+const dataLayout = "kubepilot.io/data-subpath"
+
+func databaseSubPath(template string) string {
+	switch template {
+	case "postgres", "mysql":
+		return "kp-" + template
+	}
+	return ""
+}
+
 // Each change gets a new Secret. Old templates keep referencing the old
 // immutable Secret, so version rollback does not silently use the new value.
-func applyEnv(ns, name string, container *core.Container, inputs []envInput) *core.Secret {
+func applyEnv(ns, name, id string, container *core.Container, inputs []envInput) *core.Secret {
 	var secret *core.Secret
 	for _, e := range inputs {
 		found := -1
@@ -145,7 +188,8 @@ func applyEnv(ns, name string, container *core.Container, inputs []envInput) *co
 		if e.Secret {
 			if secret == nil {
 				m := metadata(ns, name)
-				m.Name = "kp-env-" + uuid.NewString()
+				m.Name = "kp-env-" + id
+				m.Labels[instanceKey] = id
 				secret = &core.Secret{ObjectMeta: m, Immutable: ptr.To(true), Type: core.SecretTypeOpaque, Data: map[string][]byte{}}
 			}
 			secret.Data[e.Name] = []byte(e.Value)
@@ -168,6 +212,10 @@ func validateImage(image string) bool {
 }
 
 func (in install) build(ns string) (*bundle, error) {
+	return in.buildFor(ns, uuid.NewString())
+}
+
+func (in install) buildFor(ns, id string) (*bundle, error) {
 	if len(validation.IsDNS1035Label(in.Name)) != 0 || len(in.Name) > 50 {
 		return nil, fmt.Errorf("应用名称用小写字母开头，限 50 个小写字母、数字和短横线，不能以短横线结尾")
 	}
@@ -188,11 +236,10 @@ func (in install) build(ns string) (*bundle, error) {
 		return nil, err
 	}
 	d := &apps.Deployment{ObjectMeta: metadata(ns, in.Name)}
-	id := uuid.NewString()
-	selector := map[string]string{"kubepilot.io/instance": id}
+	selector := map[string]string{instanceKey: id}
 	d.Spec.Replicas = &in.Replicas
 	d.Spec.Selector = &meta.LabelSelector{MatchLabels: selector}
-	d.Spec.Template.Labels = map[string]string{"kubepilot.io/instance": id, application: in.Name, managedBy: "kubepilot"}
+	d.Spec.Template.Labels = map[string]string{instanceKey: id, application: in.Name, managedBy: "kubepilot"}
 	d.Annotations = map[string]string{"kubepilot.io/access": in.Access}
 	pod := &d.Spec.Template.Spec
 	pod.AutomountServiceAccountToken = ptr.To(false)
@@ -218,16 +265,8 @@ func (in install) build(ns string) (*bundle, error) {
 		if t.Mount != "" && (in.Storage == nil || in.Storage.Mount != t.Mount) {
 			return nil, fmt.Errorf("此模板需要持久化目录 %s", t.Mount)
 		}
-		for _, field := range t.Inputs {
-			found := false
-			for _, entry := range in.Env {
-				if field.Name == entry.Name && !entry.Remove && entry.Value != "" && (!field.Secret || entry.Secret && len(entry.Value) >= 8) {
-					found = true
-				}
-			}
-			if !found {
-				return nil, fmt.Errorf("请填写%s，密码至少 8 位并作为敏感变量保存", field.Label)
-			}
+		if err := checkTemplateInputs(t, in.Env, true); err != nil {
+			return nil, err
 		}
 		d.Labels[templateKey] = in.Template
 		switch in.Template {
@@ -241,7 +280,7 @@ func (in install) build(ns string) (*bundle, error) {
 		}
 	}
 	b := &bundle{deployment: d}
-	b.secret = applyEnv(ns, in.Name, &container, in.Env)
+	b.secret = applyEnv(ns, in.Name, id, &container, in.Env)
 	if in.Storage != nil {
 		s := in.Storage
 		if err := s.validate(); err != nil {
@@ -255,6 +294,7 @@ func (in install) build(ns string) (*bundle, error) {
 			claim = in.Name + "-data"
 			m := metadata(ns, in.Name)
 			m.Name = claim
+			m.Labels[instanceKey] = id
 			b.claim = &core.PersistentVolumeClaim{ObjectMeta: m, Spec: core.PersistentVolumeClaimSpec{
 				AccessModes: []core.PersistentVolumeAccessMode{core.ReadWriteOnce},
 				Resources:   core.VolumeResourceRequirements{Requests: core.ResourceList{core.ResourceStorage: *resource.NewQuantity(s.Size<<30, resource.BinarySI)}},
@@ -264,6 +304,15 @@ func (in install) build(ns string) (*bundle, error) {
 			}
 		}
 		mountData(d, &container, claim, s.Mount)
+		if b.claim != nil {
+			if in.Template != "" {
+				b.claim.Labels[templateKey] = in.Template
+			}
+			if sub := databaseSubPath(in.Template); sub != "" {
+				b.claim.Annotations = map[string]string{dataLayout: sub}
+				container.VolumeMounts[0].SubPath = sub
+			}
+		}
 	}
 	if in.Scale != nil {
 		b.hpa, err = in.Scale.build(ns, in.Name)

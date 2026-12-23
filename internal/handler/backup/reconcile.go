@@ -3,11 +3,14 @@ package backup
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/kubepilot/kubepilot/internal/model"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 func stringsToAny(s []string) []any {
@@ -18,9 +21,27 @@ func stringsToAny(s []string) []any {
 	return out
 }
 
+func validNamespaces(namespaces []string, project *string) bool {
+	if project != nil && (len(namespaces) != 1 || namespaces[0] != *project) {
+		return false
+	}
+	for _, ns := range namespaces {
+		if len(validation.IsDNS1123Label(ns)) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func backupSpec(record *model.BackupRecord, ttl, location string) (map[string]any, error) {
+	if duration, err := time.ParseDuration(ttl); err != nil || duration <= 0 {
+		return nil, fmt.Errorf("请设置有效的备份保留时间")
+	}
 	spec := map[string]any{"ttl": ttl}
 	if location != "" {
+		if len(validation.IsDNS1123Subdomain(location)) != 0 {
+			return nil, fmt.Errorf("请核对 Velero 存储位置名称")
+		}
 		spec["storageLocation"] = location
 	}
 	for k, v := range map[string]string{"includedNamespaces": record.Namespaces, "includedResources": record.Resources} {
@@ -29,7 +50,15 @@ func backupSpec(record *model.BackupRecord, ttl, location string) (map[string]an
 		}
 		var a []string
 		if err := json.Unmarshal([]byte(v), &a); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("备份范围无法解析，请先核对并修正")
+		}
+		if k == "includedNamespaces" && !validNamespaces(a, nil) {
+			return nil, fmt.Errorf("命名空间格式无效，请核对备份范围")
+		}
+		for _, value := range a {
+			if value == "" || strings.TrimSpace(value) != value {
+				return nil, fmt.Errorf("备份范围中包含无效项")
+			}
 		}
 		if len(a) > 0 {
 			spec[k] = stringsToAny(a)
@@ -38,7 +67,7 @@ func backupSpec(record *model.BackupRecord, ttl, location string) (map[string]an
 	return spec, nil
 }
 
-func (h *Handler) executeBackup(parent context.Context, record *model.BackupRecord, ttl, location string) {
+func (h *Handler) executeBackup(parent context.Context, record *model.BackupRecord, ttl, location string) error {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	spec, err := backupSpec(record, ttl, location)
@@ -50,9 +79,7 @@ func (h *Handler) executeBackup(parent context.Context, record *model.BackupReco
 		now := time.Now()
 		record.Status, record.Phase, record.Errors, record.CompletedAt = "failed", "SubmitFailed", 1, &now
 	}
-	if err := h.db.Save(record).Error; err != nil {
-		record.Status = "failed"
-	}
+	return h.db.Save(record).Error
 }
 
 func statusOf(item *unstructured.Unstructured, backup bool) map[string]any {

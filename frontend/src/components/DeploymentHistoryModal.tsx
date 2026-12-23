@@ -23,6 +23,7 @@ export function History({ clusterId, namespace, name, onSuccess }: HistoryProps)
   const allowed = useAuthStore((s) => s.hasPermission('deployments', 'execute'))
   const [list, setList] = useState<Revision[]>([])
   const [current, setCurrent] = useState('')
+  const [expected, setExpected] = useState<{ uid: string; generation: number }>()
   const [busy, setBusy] = useState(false)
   const [watch, setWatch] = useState<{ generation: number; images: string; revision: number }>()
   const [notice, setNotice] = useState<{ kind: 'error' | 'success' | 'warning' | 'info'; text: string }>()
@@ -32,6 +33,7 @@ export function History({ clusterId, namespace, name, onSuccess }: HistoryProps)
       const { data } = await getDeploymentHistory(clusterId, namespace, name)
       setList(data.revisions || [])
       setCurrent(data.current_revision || '')
+      setExpected({ uid: data.uid, generation: data.generation })
     } catch (e) {
       setNotice({ kind: 'error', text: errorText(e) })
     } finally {
@@ -51,7 +53,7 @@ export function History({ clusterId, namespace, name, onSuccess }: HistoryProps)
       try {
         const { data } = await inspect({ cluster: clusterId, ns: namespace }, name)
         if (!active) return
-        if (data.generation > watch.generation) {
+        if (data.uid !== expected?.uid || data.generation > watch.generation) {
           setNotice({ kind: 'warning', text: '应用已被再次修改，请核对最新版本。' })
         } else if (data.status === 'Stopped' || data.status === 'RolloutPaused') {
           setNotice({ kind: 'warning', text: '模板已更新，应用或发布处于暂停状态，尚未验证实例。' })
@@ -109,14 +111,19 @@ export function History({ clusterId, namespace, name, onSuccess }: HistoryProps)
       okText: '确认回退',
       cancelText: '取消',
       onOk: async () => {
-        const res = await rollbackDeployment(clusterId, namespace, name, v.revision, current)
+        if (!expected || !expected.uid) throw new Error('版本信息不完整，请刷新')
+        const res = await rollbackDeployment(clusterId, namespace, name, v.revision, current, expected)
         setNotice({ kind: 'info', text: '回退请求已提交，正在核实新实例和镜像。关闭后可在应用详情继续查看。' })
         setWatch({ generation: res.data.generation, images: v.images, revision: v.revision })
       },
     })
   return (
     <>
-      <Alert type="info" showIcon message="历史来自集群保留的版本。回退会生成新的版本号，不恢复外部数据。" />
+      <Alert
+        type="info"
+        showIcon
+        message="时间为实例模板首次创建时间。回退可能复用旧模板并生成新版本号，不会恢复外部数据。"
+      />
       {notice && <Alert type={notice.kind} showIcon message={notice.text} />}
       <Table<Revision>
         size="small"
@@ -143,7 +150,11 @@ export function History({ clusterId, namespace, name, onSuccess }: HistoryProps)
             title: '与当前版的主要差异',
             render: (_, r) => (String(r.revision) === current ? '—' : r.changes?.join('、') || '容器配置相同'),
           },
-          { title: '创建时间', dataIndex: 'create_time' },
+          {
+            title: '模板创建时间（本地）',
+            dataIndex: 'create_time',
+            render: (value: string) => new Date(value).toLocaleString(),
+          },
           {
             title: '操作',
             render: (_, r) =>

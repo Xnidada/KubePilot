@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"reflect"
+	"sort"
 )
 
 type KubectlExecutor interface {
@@ -44,6 +45,34 @@ func (h *Handler) SetKubectlExecutor(executor KubectlExecutor) {
 	h.kubectlExecutor = executor
 }
 
+func changedNames[T any](from, to []T, key func(T) string) string {
+	before, after := map[string]T{}, map[string]T{}
+	for _, v := range from {
+		before[key(v)] = v
+	}
+	for _, v := range to {
+		after[key(v)] = v
+	}
+	var changed []string
+	for k, v := range before {
+		if other, ok := after[k]; !ok {
+			changed = append(changed, "移除 "+k)
+		} else if !reflect.DeepEqual(v, other) {
+			changed = append(changed, "修改 "+k)
+		}
+	}
+	for k := range after {
+		if _, ok := before[k]; !ok {
+			changed = append(changed, "新增 "+k)
+		}
+	}
+	if len(changed) == 0 {
+		return ""
+	}
+	sort.Strings(changed)
+	return "（" + strings.Join(changed, "、") + "）"
+}
+
 // Show which settings would change without returning historical environment values.
 func templateChanges(current, target corev1.PodSpec) []string {
 	changes := []string{}
@@ -59,7 +88,8 @@ func templateChanges(current, target corev1.PodSpec) []string {
 			changes = append(changes, a.Name+" 镜像 "+a.Image+" → "+b.Image)
 		}
 		if !reflect.DeepEqual(a.Env, b.Env) || !reflect.DeepEqual(a.EnvFrom, b.EnvFrom) {
-			changes = append(changes, a.Name+" 环境变量或引用")
+			keys := changedNames(a.Env, b.Env, func(e corev1.EnvVar) string { return e.Name })
+			changes = append(changes, a.Name+" 环境变量或引用"+keys)
 		}
 		if !reflect.DeepEqual(a.Resources, b.Resources) {
 			changes = append(changes, a.Name+" 资源规格")
@@ -75,7 +105,8 @@ func templateChanges(current, target corev1.PodSpec) []string {
 		}
 	}
 	if !reflect.DeepEqual(current.Volumes, target.Volumes) {
-		changes = append(changes, "存储卷引用")
+		keys := changedNames(current.Volumes, target.Volumes, func(v corev1.Volume) string { return v.Name })
+		changes = append(changes, "存储卷引用"+keys)
 	}
 	if len(changes) == 0 && !reflect.DeepEqual(current, target) {
 		changes = append(changes, "其他容器或调度配置")
@@ -112,6 +143,7 @@ func (h *Handler) ListDeployments(c *gin.Context) {
 	}
 
 	type DeploymentInfo struct {
+		UID        string   `json:"uid"`
 		Desired    int32    `json:"desired"`
 		Generation int64    `json:"generation"`
 		Revision   string   `json:"revision"`
@@ -146,7 +178,7 @@ func (h *Handler) ListDeployments(c *gin.Context) {
 
 		status := k8s.DeploymentState(&d)
 		result = append(result, DeploymentInfo{
-			Desired: replicas, Generation: d.Generation, Revision: d.Annotations["deployment.kubernetes.io/revision"],
+			UID: string(d.UID), Desired: replicas, Generation: d.Generation, Revision: d.Annotations["deployment.kubernetes.io/revision"],
 			Managed: d.Labels["app.kubernetes.io/managed-by"] == "kubepilot", Template: d.Labels["kubepilot.io/template"],
 			Name:      d.Name,
 			Namespace: d.Namespace,
@@ -417,6 +449,7 @@ func (h *Handler) ScaleDeployment(c *gin.Context) {
 		Replicas    *int32 `json:"replicas" binding:"required,min=0"`
 		Generation  int64  `json:"generation"`
 		ConfirmStop bool   `json:"confirm_stop"`
+		UID         string `json:"uid"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request")
@@ -436,12 +469,16 @@ func (h *Handler) ScaleDeployment(c *gin.Context) {
 		return
 	}
 
-	if req.Generation != 0 && req.Generation != deployment.Generation {
+	if deployment.DeletionTimestamp != nil || req.UID != "" && req.UID != string(deployment.UID) || req.Generation != 0 && req.Generation != deployment.Generation {
 		response.Error(c, 409, "应用已变更，请刷新后重试")
 		return
 	}
 	if *req.Replicas == 0 && !req.ConfirmStop {
 		response.BadRequest(c, "请确认暂停应用，实例数为零将停止服务")
+		return
+	}
+	if err := canSetReplicas(c.Request.Context(), client.Clientset, deployment, *req.Replicas, true); err != nil {
+		response.Error(c, 409, err.Error())
 		return
 	}
 	deployment.Spec.Replicas = req.Replicas
@@ -497,6 +534,12 @@ func (h *Handler) UpdateDeployment(c *gin.Context) {
 		if *req.Replicas == 0 && !req.ConfirmStop {
 			response.BadRequest(c, "缩容至零前需确认停服")
 			return
+		}
+		if deployment.Spec.Replicas != nil && *req.Replicas != *deployment.Spec.Replicas {
+			if err := canSetReplicas(c.Request.Context(), client.Clientset, deployment, *req.Replicas, true); err != nil {
+				response.Error(c, 409, err.Error())
+				return
+			}
 		}
 		deployment.Spec.Replicas = req.Replicas
 	}
@@ -852,7 +895,7 @@ func (h *Handler) GetDeploymentHistory(c *gin.Context) {
 		revisions = append(revisions, RevisionInfo{
 			Revision:   revision,
 			Replicas:   *rs.Spec.Replicas,
-			CreateTime: rs.CreationTimestamp.Format("2006-01-02 15:04:05"),
+			CreateTime: rs.CreationTimestamp.UTC().Format(time.RFC3339),
 			Images:     images,
 			Changes:    templateChanges(deployment.Spec.Template.Spec, rs.Spec.Template.Spec),
 		})
@@ -871,7 +914,8 @@ func (h *Handler) GetDeploymentHistory(c *gin.Context) {
 		"deployment":       name,
 		"namespace":        namespace,
 		"current_revision": deployment.Annotations["deployment.kubernetes.io/revision"],
-		"revisions":        revisions,
+		"uid":              deployment.UID, "generation": deployment.Generation,
+		"revisions": revisions,
 	}
 
 	response.Success(c, result)
@@ -888,8 +932,10 @@ func (h *Handler) RollbackDeployment(c *gin.Context) {
 	name := c.Param("name")
 
 	var req struct {
-		Revision int    `json:"revision" binding:"min=1"`
-		From     string `json:"from"`
+		Revision   int    `json:"revision" binding:"min=1"`
+		From       string `json:"from"`
+		UID        string `json:"uid"`
+		Generation int64  `json:"generation"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request: "+err.Error())
@@ -941,12 +987,18 @@ func (h *Handler) RollbackDeployment(c *gin.Context) {
 		return
 	}
 
-	if req.From != "" && req.From != deployment.Annotations["deployment.kubernetes.io/revision"] {
+	if deployment.DeletionTimestamp != nil || req.UID != "" && req.UID != string(deployment.UID) || req.Generation != 0 && req.Generation != deployment.Generation || req.From != "" && req.From != deployment.Annotations["deployment.kubernetes.io/revision"] {
 		response.Error(c, 409, "当前版本已改变，请重新检查差异")
 		return
 	}
 	deployment.Spec.Template = *targetRS.Spec.Template.DeepCopy()
 	delete(deployment.Spec.Template.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+	if deployment.Spec.Replicas != nil {
+		if err := canSetReplicas(c.Request.Context(), client.Clientset, deployment, *deployment.Spec.Replicas, false); err != nil {
+			response.Error(c, 409, err.Error())
+			return
+		}
+	}
 	updated, err := client.Clientset.AppsV1().Deployments(namespace).Update(ctx, deployment, metav1.UpdateOptions{})
 	if err != nil {
 		response.InternalError(c, "回退请求未被接受，请刷新检查当前版本")
@@ -1154,21 +1206,25 @@ func (h *Handler) GetPodLogs(c *gin.Context) {
 		return
 	}
 
-	ctx := context.Background()
-	lines, _ := strconv.ParseInt(tailLines, 10, 64)
-	opts := &metav1.ListOptions{
-		Limit: lines,
-	}
-
-	_ = opts
-	logs, err := client.Clientset.CoreV1().Pods(namespace).GetLogs(name, &corev1.PodLogOptions{
-		TailLines: &lines,
-	}).DoRaw(ctx)
-	if err != nil {
-		response.InternalError(c, err.Error())
+	lines, err := strconv.ParseInt(tailLines, 10, 64)
+	if err != nil || lines < 1 || lines > 5000 {
+		response.BadRequest(c, "请选择 1 至 5000 行日志")
 		return
 	}
-
+	previous := c.Query("previous") == "true"
+	limit := int64(4 << 20)
+	logs, err := client.Clientset.CoreV1().Pods(namespace).GetLogs(name, &corev1.PodLogOptions{
+		Container: c.Query("container"), TailLines: &lines, Previous: previous, LimitBytes: &limit,
+	}).DoRaw(c.Request.Context())
+	if err != nil {
+		if previous {
+			response.BadRequest(c, "暂时无法读取上次日志，请确认该容器发生过重启且日志仍保留")
+			return
+		}
+		response.BadRequest(c, "暂时无法读取日志，请检查容器是否已启动、所选容器及访问权限")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
 	c.Data(200, "text/plain; charset=utf-8", logs)
 }
 

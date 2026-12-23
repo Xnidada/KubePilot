@@ -76,7 +76,7 @@ const WorkloadDeployments: React.FC = () => {
   const commitScale = async (values: {replicas:number}) => {
     if (!selectedDeployment) return
     try {
-      await scaleDeployment(selectedCluster, selectedDeployment.namespace, selectedDeployment.name, values.replicas, selectedDeployment.generation, values.replicas===0)
+      await scaleDeployment(selectedCluster, selectedDeployment.namespace, selectedDeployment.name, values.replicas, selectedDeployment.generation, values.replicas===0, selectedDeployment.uid)
       message.success(`伸缩 ${selectedDeployment.name} 到 ${values.replicas} 个副本`)
       setScaleModalVisible(false)
       form.resetFields()

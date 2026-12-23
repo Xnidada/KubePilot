@@ -24,6 +24,7 @@ const (
 	application = "kubepilot.io/application"
 	ownedBy     = "kubepilot.io/deployment-uid"
 	templateKey = "kubepilot.io/template"
+	instanceKey = "kubepilot.io/instance"
 )
 
 type request struct {
@@ -52,6 +53,7 @@ var endpoints = []endpoint{
 	{"POST", "/detail/:name/network", "services", "view", (*request).network},
 	{"POST", "/detail/:name/scale-policy", "hpas", "create", (*request).autoscale},
 	{"POST", "/detail/:name/remove", "deployments", "delete", (*request).remove},
+	{"GET", "/detail/:name/reach", "services", "view", (*request).reach},
 	{"GET", "/detail/:name/dns", "ingresses", "view", (*request).dns},
 }
 

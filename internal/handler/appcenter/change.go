@@ -1,11 +1,14 @@
 package appcenter
 
 import (
+	"path"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/kubepilot/kubepilot/internal/pkg/response"
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
@@ -78,7 +81,7 @@ func (r *request) change(c *gin.Context) {
 			return
 		}
 		s, err := r.client.CoreV1().Secrets(r.ns).Get(r.ctx, in.PullSecret, meta.GetOptions{})
-		if err != nil || s.Type != core.SecretTypeDockerConfigJson {
+		if err != nil || s.DeletionTimestamp != nil || s.Type != core.SecretTypeDockerConfigJson {
 			response.BadRequest(c, "镜像仓库凭据不可用")
 			return
 		}
@@ -113,22 +116,21 @@ func (r *request) change(c *gin.Context) {
 		d.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	if in.Storage != nil {
-		if in.Storage.Existing == "" || in.Storage.validate() != nil || ptr.Deref(d.Spec.Replicas, 1) > 1 || !r.can("hpas", "view") {
-			response.BadRequest(c, "请为单实例应用选择已有数据卷和有效的绝对路径，并确认自动扩容权限")
+		if in.Storage.Existing == "" || in.Storage.validate() != nil || ptr.Deref(d.Spec.Replicas, 1) > 1 {
+			response.BadRequest(c, "请为单实例应用选择已有数据卷和有效的绝对路径")
 			return
 		}
-		if err := r.checkClaim(in.Storage); err != nil {
+		if !r.ensureNoPolicy(c, d.Name) {
+			return
+		}
+		if _, err := r.existingClaim(in.Storage, "", true); err != nil {
 			response.BadRequest(c, err.Error())
 			return
 		}
-		list, err := r.client.AutoscalingV2().HorizontalPodAutoscalers(r.ns).List(r.ctx, meta.ListOptions{})
-		if err != nil {
-			fail(c, "检查自动扩容", err)
-			return
-		}
-		for _, v := range list.Items {
-			if v.Spec.ScaleTargetRef.Kind == "Deployment" && v.Spec.ScaleTargetRef.Name == r.name {
-				response.BadRequest(c, "应用正在使用自动扩容，无法添加独占卷")
+		for _, m := range ct.VolumeMounts {
+			existing, proposed := strings.TrimSuffix(path.Clean(m.MountPath), "/")+"/", in.Storage.Mount+"/"
+			if strings.HasPrefix(existing, proposed) || strings.HasPrefix(proposed, existing) {
+				response.BadRequest(c, "目录与已有挂载重叠，请选择其他路径")
 				return
 			}
 		}
@@ -144,7 +146,13 @@ func (r *request) change(c *gin.Context) {
 		response.BadRequest(c, err.Error())
 		return
 	}
-	secret := applyEnv(r.ns, r.name, ct, in.Env)
+	if t := catalogEntry(d.Labels[templateKey]); t != nil && ct.Name == d.Name {
+		if err := checkTemplateInputs(t, in.Env, false); err != nil {
+			response.BadRequest(c, err.Error())
+			return
+		}
+	}
+	secret := applyEnv(r.ns, r.name, uuid.NewString(), ct, in.Env)
 	if secret != nil {
 		if !r.require(c, "secrets", "create") {
 			return
@@ -171,9 +179,10 @@ func (r *request) change(c *gin.Context) {
 }
 
 type ownedResource struct {
-	kind, name string
-	uid        types.UID
-	delete     func(meta.DeleteOptions) error
+	kind, name      string
+	uid             types.UID
+	resourceVersion string
+	delete          func(meta.DeleteOptions) error
 }
 
 // Explicit deletion means each resource still requires its own delete grant.
@@ -210,24 +219,34 @@ func (r *request) remove(c *gin.Context) {
 		ing := r.client.NetworkingV1().Ingresses(r.ns)
 		hpa := r.client.AutoscalingV2().HorizontalPodAutoscalers(r.ns)
 		if v, err := ing.Get(r.ctx, r.name, meta.GetOptions{}); err == nil {
-			if belongs(d, v) {
-				children = append(children, ownedResource{"ingresses", v.Name, v.UID, func(o meta.DeleteOptions) error { return ing.Delete(r.ctx, v.Name, o) }})
+			if managedIngress(d, v) {
+				// Match the current detail page even if the route was repointed
+				// after the operator opened the confirmation dialog.
+				name := v.Spec.Rules[0].HTTP.Paths[0].Backend.Service.Name
+				backend, e := svcs.Get(r.ctx, name, meta.GetOptions{})
+				if e != nil && !apierrors.IsNotFound(e) {
+					fail(c, "核对域名目标服务", e)
+					return
+				}
+				if e == nil && matches(d, backend) {
+					children = append(children, ownedResource{"ingresses", v.Name, v.UID, v.ResourceVersion, func(o meta.DeleteOptions) error { return ing.Delete(r.ctx, v.Name, o) }})
+				}
 			}
 		} else if !apierrors.IsNotFound(err) {
 			fail(c, "核对域名", err)
 			return
 		}
 		if v, err := hpa.Get(r.ctx, r.name, meta.GetOptions{}); err == nil {
-			if belongs(d, v) && v.Spec.ScaleTargetRef.Kind == "Deployment" && v.Spec.ScaleTargetRef.Name == d.Name {
-				children = append(children, ownedResource{"hpas", v.Name, v.UID, func(o meta.DeleteOptions) error { return hpa.Delete(r.ctx, v.Name, o) }})
+			if belongs(d, v) && targets(v.Spec.ScaleTargetRef, d.Name) {
+				children = append(children, ownedResource{"hpas", v.Name, v.UID, v.ResourceVersion, func(o meta.DeleteOptions) error { return hpa.Delete(r.ctx, v.Name, o) }})
 			}
 		} else if !apierrors.IsNotFound(err) {
 			fail(c, "核对扩容策略", err)
 			return
 		}
 		if v, err := svcs.Get(r.ctx, r.name, meta.GetOptions{}); err == nil {
-			if belongs(d, v) && matches(d, v) {
-				children = append(children, ownedResource{"services", v.Name, v.UID, func(o meta.DeleteOptions) error { return svcs.Delete(r.ctx, v.Name, o) }})
+			if managedService(d, v) {
+				children = append(children, ownedResource{"services", v.Name, v.UID, v.ResourceVersion, func(o meta.DeleteOptions) error { return svcs.Delete(r.ctx, v.Name, o) }})
 			}
 		} else if !apierrors.IsNotFound(err) {
 			fail(c, "核对入口", err)
@@ -249,7 +268,7 @@ func (r *request) remove(c *gin.Context) {
 	}
 	deleted := []string{}
 	for _, v := range children {
-		if err := v.delete(meta.DeleteOptions{Preconditions: &meta.Preconditions{UID: &v.uid}}); err != nil && !apierrors.IsNotFound(err) {
+		if err := v.delete(meta.DeleteOptions{Preconditions: &meta.Preconditions{UID: &v.uid, ResourceVersion: &v.resourceVersion}}); err != nil && !apierrors.IsNotFound(err) {
 			response.SuccessWithMessage(c, stepError("移除"+v.kind, err), gin.H{"partial": true, "completed": deleted})
 			return
 		}

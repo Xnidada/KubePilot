@@ -20,10 +20,12 @@ import { ArrowRightOutlined, CheckCircleOutlined, SafetyCertificateOutlined } fr
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { catalog, deploy, preview, type CatalogItem, type Check, type Install } from '../../api/apps'
 import { Environment, appPath, envName, errorText, paramsFor, type Scope } from './scope'
+import ComposeDraft from './ComposeDraft'
 import { accessNames, normalize } from './logic'
 import {
   Ask,
   CapacityFields,
+  ClaimNotice,
   Credential,
   DomainFields,
   ScaleFields,
@@ -84,7 +86,13 @@ function InstallForm({
   const [plan, setPlan] = useState<{ request: Install; check: Check }>()
   const [ack, setAck] = useState(false)
   const [problem, fail] = useState('')
-  const [partial, setPartial] = useState<{ name: string; uid?: string; done: string[]; remaining: string[] }>()
+  const [partial, setPartial] = useState<{
+    name: string
+    uid?: string
+    done: string[]
+    remaining: string[]
+    resume?: Record<string, unknown>
+  }>()
   const access = Form.useWatch('access', form)
   const existing = Form.useWatch(['storage', 'existing'], form)
   const storageClass = Form.useWatch(['storage', 'class'], form)
@@ -117,6 +125,14 @@ function InstallForm({
     setBusy('preview')
     try {
       const request = normalize({ ...v, template: template?.id }, storage, scale)
+      if (request.storage?.existing) {
+        const volume = data.claims.find((claim) => claim.name === request.storage?.existing)
+        if (!volume) {
+          fail('所选数据卷已变化，请刷新后重新选择')
+          return
+        }
+        request.storage.uid = volume.uid
+      }
       const res = await preview(t, request)
       setAck(false)
       setPlan({ request, check: res.data })
@@ -132,10 +148,16 @@ function InstallForm({
     setBusy('deploy')
     fail('')
     try {
-      const res = await deploy(t, plan.request)
+      const res = await deploy(t, { ...plan.request, resume: partial?.resume })
       const { name } = plan.request
       if (res.data.partial) {
-        setPartial({ name, uid: res.data.uid, done: res.data.completed, remaining: res.data.remaining || [] })
+        setPartial({
+          name,
+          uid: res.data.uid,
+          done: res.data.completed,
+          remaining: res.data.remaining || [],
+          resume: res.data.resume,
+        })
         fail(res.message)
       } else {
         nav(appPath(t, name), {
@@ -145,7 +167,7 @@ function InstallForm({
       }
     } catch (e) {
       fail(errorText(e))
-      setPlan(undefined)
+      if (!partial) setPlan(undefined)
     } finally {
       setBusy(undefined)
     }
@@ -158,10 +180,16 @@ function InstallForm({
         subTitle={problem}
         extra={
           <Space wrap>
-            {partial.uid && (
-              <Button type="primary" onClick={() => nav(appPath(t, partial.name, 'network'))}>
-                检查并补齐入口
+            {partial.resume && (
+              <Button type="primary" loading={!!busy} onClick={submit}>
+                只重试未完成的步骤
               </Button>
+            )}
+            {partial.uid && partial.remaining.some((step) => step.includes('自动扩容')) && (
+              <Button onClick={() => nav(appPath(t, partial.name, 'capacity'))}>检查自动扩容</Button>
+            )}
+            {partial.uid && partial.remaining.some((step) => /域名|入口/.test(step)) && (
+              <Button onClick={() => nav(appPath(t, partial.name, 'network'))}>检查并补齐入口</Button>
             )}
             <Button onClick={back}>查看应用列表</Button>
             {!partial.uid && (
@@ -169,6 +197,7 @@ function InstallForm({
                 onClick={() => {
                   setPartial(undefined)
                   setPlan(undefined)
+                  reload()
                 }}
               >
                 返回配置
@@ -179,7 +208,9 @@ function InstallForm({
       >
         <p>已创建 {partial.done.join('、') || '无'}</p>
         <p>未完成 {partial.remaining.join('、')}</p>
-        <p>已创建的资源会保留。请先检查现状，已有卷可通过“选用已有数据卷”继续使用。</p>
+        <p>
+          已创建的资源会保留。当前页面可在 15 分钟内重试未完成步骤，重启或过期后请检查已有资源，按需选用已有卷。
+        </p>
       </Result>
     )
   return (
@@ -195,11 +226,23 @@ function InstallForm({
           <Space wrap>
             {store && <Button onClick={() => nav('/appstore?' + paramsFor(t))}>选择商店模板</Button>}
             <Button onClick={() => nav('/workloads/deployments/create?' + paramsFor(t))}>高级部署</Button>
-            <Ask
-              t={t}
-              label="用自然语言描述"
-              question="帮我规划一个新应用的镜像、网络、资源、持久化和验证方案。我希望部署："
-            />
+            {!template && (
+              <ComposeDraft
+                apply={(draft) => {
+                  setStorage(!!draft.storage)
+                  setScale(false)
+                  form.setFieldValue('storage', draft.storage || { mount: '/data', size: 5 })
+                  form.setFieldsValue(draft)
+                  form.setFieldsValue({
+                    domain: undefined,
+                    tls: undefined,
+                    ingressClass: undefined,
+                    healthPath: undefined,
+                  })
+                  fail('')
+                }}
+              />
+            )}
           </Space>
         </div>
         {template && <Alert style={{ marginTop: 14 }} type="info" showIcon message={template.description} />}
@@ -338,6 +381,7 @@ function InstallForm({
                       }))}
                     />
                   </Form.Item>
+                  {existing && <ClaimNotice data={data} selected={existing} />}
                   {!existing && (
                     <>
                       <Form.Item label="新建容量" name={['storage', 'size']} rules={required}>
