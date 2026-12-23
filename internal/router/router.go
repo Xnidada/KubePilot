@@ -7,6 +7,7 @@ import (
 	"github.com/kubepilot/kubepilot/internal/authz"
 	"github.com/kubepilot/kubepilot/internal/config"
 	"github.com/kubepilot/kubepilot/internal/handler/alert"
+	"github.com/kubepilot/kubepilot/internal/handler/appcenter"
 	"github.com/kubepilot/kubepilot/internal/handler/auth"
 	"github.com/kubepilot/kubepilot/internal/handler/cluster"
 	opsHandler "github.com/kubepilot/kubepilot/internal/handler/ops"
@@ -253,6 +254,7 @@ func Setup(cfg *config.Config, cacheInstance cache.Cache, modReg *module.Registr
 			// Workload management
 			workloads := protected.Group("/clusters/:id/workloads")
 			{
+				appcenter.RegisterRoutes(workloads, cfg.ModuleEnabled("appstore"))
 				// Deployments
 				workloads.GET("/deployments", workloadHandler.ListDeployments)
 				workloads.POST("/deployments", workloadHandler.CreateDeployment)

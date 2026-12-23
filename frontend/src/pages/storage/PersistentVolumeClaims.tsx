@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useRef, useEffect, useState } from 'react'
 import { Card, Table, Tag, Button, Space, Typography, Select, Tooltip, Modal, Form, Input, message } from 'antd'
 import {
   PlusOutlined,
@@ -8,78 +8,56 @@ import {
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { getPVCs, createPVC, updatePVC, deletePVC, PVC } from '../../api/storage'
-import { getClusterList, Cluster } from '../../api/cluster'
-import { getNamespaceNames } from '../../api/workload'
+import { useWorkloadScope } from '../../hooks/useWorkloadScope'
+import { clusterName } from '../apps/scope'
 
 const { Title } = Typography
 
 const PersistentVolumeClaims: React.FC = () => {
   const [pvcs, setPVCs] = useState<PVC[]>([])
   const [loading, setLoading] = useState(false)
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [namespaces, setNamespaces] = useState<string[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [selectedNamespace, setSelectedNamespace] = useState<string>('')
+  const { clusters, selectedCluster, selectedNamespace, namespaces, setSelectedCluster, setSelectedNamespace, label } = useWorkloadScope()
+  const sequence = useRef(0)
+
   const [modalVisible, setModalVisible] = useState(false)
   const [editingPVC, setEditingPVC] = useState<PVC | null>(null)
   const [form] = Form.useForm()
 
   useEffect(() => {
-    fetchClusters()
-  }, [])
+    sequence.current++
+    setPVCs([])
 
-  useEffect(() => {
-    if (selectedCluster) {
-      fetchNamespaces()
-      fetchPVCs()
-    }
+    if (selectedCluster) void fetchPVCs()
   }, [selectedCluster, selectedNamespace])
 
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data && res.data.length > 0) {
-        setSelectedCluster(res.data[0].id)
-      }
-    } catch (error) {
-      console.error('Failed to fetch clusters:', error)
-    }
-  }
-
-  const fetchNamespaces = async () => {
-    try {
-      const res = await getNamespaceNames(selectedCluster)
-      setNamespaces(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch namespaces:', error)
-    }
-  }
-
   const fetchPVCs = async () => {
+    if (!selectedCluster) return
+    const request = ++sequence.current
     setLoading(true)
     try {
       const res = await getPVCs(selectedCluster, selectedNamespace)
-      setPVCs(res.data || [])
+      if (sequence.current === request) setPVCs(res.data || [])
     } catch (error) {
       console.error('Failed to fetch PVCs:', error)
     } finally {
-      setLoading(false)
+      if (sequence.current === request) setLoading(false)
     }
   }
 
   const handleDelete = (record: PVC) => {
+    let confirmed = ''
+    const expected=record.namespace+'/'+record.name
     Modal.confirm({
-      title: '确认删除',
-      content: `确定要删除 PVC "${record.name}" 吗？`,
+      title: '确认删除数据卷？',
+      okType:'danger',okText:'确认删除数据卷',cancelText:'取消',
+      content:<><p>{label} / {expected} · {record.capacity}</p>
+        <p>存储类型 {record.storage_class||'默认'}。若实际回收策略为 Delete，底层文件也可能永久删除。请确认备份，并输入 {expected}。</p>
+        <Input autoComplete="off" aria-label="输入完整卷名" onChange={e=>{confirmed=e.target.value}}/></>,
       onOk: async () => {
-        try {
-          await deletePVC(selectedCluster, record.namespace, record.name)
-          message.success('删除成功')
-          fetchPVCs()
-        } catch (error) {
-          console.error('Delete failed:', error)
-        }
+        if(confirmed!==expected){message.warning('卷名不匹配，已停止操作');return Promise.reject()}
+        await deletePVC(selectedCluster, record.namespace, record.name,record.uid,confirmed)
+        message.info('已提交删除，请等待卷释放并核对回收状态')
+        fetchPVCs()
       },
     })
   }
@@ -99,6 +77,7 @@ const PersistentVolumeClaims: React.FC = () => {
   const handleCreate = () => {
     setEditingPVC(null)
     form.resetFields()
+    form.setFieldsValue({namespace:selectedNamespace||undefined,access_modes:'ReadWriteOnce',capacity:'5Gi'})
     setModalVisible(true)
   }
 
@@ -207,14 +186,14 @@ const PersistentVolumeClaims: React.FC = () => {
         <Title level={4}>PersistentVolumeClaim (PVC)</Title>
         <Space>
           <Select
-            value={selectedCluster}
+            value={selectedCluster || undefined}
             onChange={setSelectedCluster}
             style={{ width: 200 }}
             placeholder="选择集群"
-            options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
+            options={clusters.map(c => ({ label: clusterName(c), value: c.id }))}
           />
           <Select
-            value={selectedNamespace}
+            value={selectedNamespace || undefined}
             onChange={setSelectedNamespace}
             style={{ width: 150 }}
             placeholder="选择命名空间"

@@ -1,6 +1,6 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useRef, useEffect, useState, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Card, Table, Tag, Button, Space, Typography, Select, Input, Tooltip, Modal, Form, message } from 'antd'
+import { Card, Table, Tag, Button, Space, Typography, Select, Input, InputNumber, Tooltip, Modal, Form, message } from 'antd'
 import {
   PlusOutlined,
   SyncOutlined,
@@ -13,8 +13,9 @@ import {
   ReloadOutlined,
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { getDeployments, createDeployment, scaleDeployment, deleteDeployment, Deployment, getNamespaceNames, batchOperation } from '../../api/workload'
-import { getClusterList, Cluster } from '../../api/cluster'
+import { getDeployments, createDeployment, scaleDeployment, deleteDeployment, Deployment, batchOperation } from '../../api/workload'
+import { useWorkloadScope } from '../../hooks/useWorkloadScope'
+import { clusterName, appPath } from '../apps/scope'
 import EditDeploymentModal from '../../components/EditDeploymentModal'
 import DeploymentHistoryModal from '../../components/DeploymentHistoryModal'
 import YAMLEditor from '../../components/YAMLEditor'
@@ -27,10 +28,9 @@ const WorkloadDeployments: React.FC = () => {
   const navigate = useNavigate()
   const [deployments, setDeployments] = useState<Deployment[]>([])
   const [loading, setLoading] = useState(false)
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [namespaces, setNamespaces] = useState<string[]>([])
-  const [selectedNamespace, setSelectedNamespace] = useState<string>('')
+  const { clusters, selectedCluster, selectedNamespace, namespaces, setSelectedCluster, setSelectedNamespace, query, label } = useWorkloadScope()
+  const sequence = useRef(0)
+
   const [searchText, setSearchText] = useState('')
   const [scaleModalVisible, setScaleModalVisible] = useState(false)
   const [editModalVisible, setEditModalVisible] = useState(false)
@@ -43,62 +43,40 @@ const WorkloadDeployments: React.FC = () => {
   const [createForm] = Form.useForm()
 
   useEffect(() => {
-    fetchClusters()
-  }, [])
-
-  useEffect(() => {
-    if (selectedCluster) {
-      fetchNamespaces()
-      fetchDeployments()
-    }
+    sequence.current++
+    setDeployments([])
+    setSelectedRowKeys([])
+    setSelectedDeployment(null);setScaleModalVisible(false);setHistoryModalVisible(false);setEditModalVisible(false);setYamlModalVisible(false)
+    if (selectedCluster) void fetchDeployments()
   }, [selectedCluster, selectedNamespace])
 
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data && res.data.length > 0) {
-        setSelectedCluster(res.data[0].id)
-      }
-    } catch (error) {
-      console.error('Failed to fetch clusters:', error)
-    }
-  }
-
-  const fetchNamespaces = async () => {
-    try {
-      const res = await getNamespaceNames(selectedCluster)
-      setNamespaces(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch namespaces:', error)
-    }
-  }
-
   const fetchDeployments = useCallback(async () => {
+    if (!selectedCluster) return
+    const request = ++sequence.current
     setLoading(true)
     try {
       const res = await getDeployments(selectedCluster, selectedNamespace || undefined)
-      setDeployments(res.data || [])
+      if (sequence.current === request) setDeployments(res.data || [])
     } catch (error) {
       console.error('Failed to fetch deployments:', error)
     } finally {
-      setLoading(false)
+      if (sequence.current === request) setLoading(false)
     }
   }, [selectedCluster, selectedNamespace])
 
   // 自动轮询：当有 Terminating 状态的资源时自动刷新
-  usePolling(fetchDeployments, hasTerminatingResource(deployments), { interval: 3000 })
+  usePolling(fetchDeployments, hasTerminatingResource(deployments) || deployments.some(d=>d.status==='Updating'), { interval: 3000 })
 
   const handleScale = (record: Deployment) => {
     setSelectedDeployment(record)
     setScaleModalVisible(true)
-    form.setFieldsValue({ replicas: parseInt(record.ready.split('/')[0]) })
+    form.setFieldsValue({ replicas: record.desired })
   }
 
-  const handleScaleSubmit = async (values: any) => {
+  const commitScale = async (values: {replicas:number}) => {
     if (!selectedDeployment) return
     try {
-      await scaleDeployment(selectedCluster, selectedDeployment.namespace, selectedDeployment.name, values.replicas)
+      await scaleDeployment(selectedCluster, selectedDeployment.namespace, selectedDeployment.name, values.replicas, selectedDeployment.generation, values.replicas===0)
       message.success(`伸缩 ${selectedDeployment.name} 到 ${values.replicas} 个副本`)
       setScaleModalVisible(false)
       form.resetFields()
@@ -108,10 +86,19 @@ const WorkloadDeployments: React.FC = () => {
     }
   }
 
+  const handleScaleSubmit = (values:{replicas:number})=>{
+    if (!selectedDeployment) return
+    if(values.replicas===0){
+      Modal.confirm({title:'确认暂停应用？',okText:'停止服务',okType:'danger',cancelText:'取消',
+        content:label+' / '+selectedDeployment.namespace+' / '+selectedDeployment.name+'。目标实例数将变为 0，服务会中断。',onOk:()=>commitScale(values)})
+    } else void commitScale(values)
+  }
+
   const handleDelete = (record: Deployment) => {
     Modal.confirm({
       title: '确认删除',
-      content: `确定要删除 Deployment "${record.name}" 吗？`,
+      content: `${label} / ${record.namespace} / ${record.name}。此操作会停止服务并删除受管实例，网络入口和数据卷不会由本操作清理。`,
+      okType:"danger", okText:"删除应用",cancelText:"取消",
       onOk: async () => {
         try {
           await deleteDeployment(selectedCluster, record.namespace, record.name)
@@ -142,7 +129,7 @@ const WorkloadDeployments: React.FC = () => {
     }
     Modal.confirm({
       title: '批量删除',
-      content: `确定要删除选中的 ${selectedRowKeys.length} 个 Deployment 吗？`,
+      content: <div>{label} · 删除后以下应用将停止服务。{selectedRowKeys.map(key=><p key={key}>{key}</p>)}</div>,
       okText: '删除',
       okType: 'danger',
       onOk: async () => {
@@ -151,8 +138,9 @@ const WorkloadDeployments: React.FC = () => {
           return { kind: 'Deployment', name, namespace }
         })
         try {
-          await batchOperation({ cluster_id: selectedCluster, resources, action: 'delete' })
-          message.success(`已删除 ${resources.length} 个 Deployment`)
+          const {data} = await batchOperation({ cluster_id: selectedCluster, resources, action: 'delete' })
+          if(data.failed) Modal.warning({title:'部分操作失败',content:data.results.filter(v=>v.status==='failed').map(v=><p key={v.ns+'/'+v.name}>{v.ns}/{v.name}</p>)})
+          else message.info(`已提交删除 ${data.success} 个 Deployment`)
           setSelectedRowKeys([])
           fetchDeployments()
         } catch (e) {
@@ -169,15 +157,16 @@ const WorkloadDeployments: React.FC = () => {
     }
     Modal.confirm({
       title: '批量重启',
-      content: `确定要重启选中的 ${selectedRowKeys.length} 个 Deployment 吗？`,
+      content: <div>{label} · 重启可能短暂中断以下应用。{selectedRowKeys.map(key=><p key={key}>{key}</p>)}</div>,
       onOk: async () => {
         const resources = selectedRowKeys.map(key => {
           const [namespace, name] = key.split('/')
           return { kind: 'Deployment', name, namespace }
         })
         try {
-          await batchOperation({ cluster_id: selectedCluster, resources, action: 'restart' })
-          message.success(`已重启 ${resources.length} 个 Deployment`)
+          const {data} = await batchOperation({ cluster_id: selectedCluster, resources, action: 'restart' })
+          if(data.failed) Modal.warning({title:'部分操作失败',content:data.results.filter(v=>v.status==='failed').map(v=><p key={v.ns+'/'+v.name}>{v.ns}/{v.name}</p>)})
+          else message.info(`已提交重启 ${data.success} 个 Deployment`)
           setSelectedRowKeys([])
           fetchDeployments()
         } catch (e) {
@@ -208,6 +197,7 @@ const WorkloadDeployments: React.FC = () => {
   const columns: ColumnsType<Deployment> = [
     {
       title: '名称',
+      render: (_,r) => <Button type="link" onClick={()=>navigate(appPath({cluster:selectedCluster,ns:r.namespace},r.name))}>{r.name}</Button>,
       dataIndex: 'name',
       key: 'name',
       filteredValue: searchText ? [searchText] : null,
@@ -230,7 +220,7 @@ const WorkloadDeployments: React.FC = () => {
       key: 'ready',
       render: (ready) => {
         const [current, desired] = ready.split('/')
-        const isReady = current === desired
+        const isReady = current === desired && Number(desired)>0
         return (
           <Tag color={isReady ? 'success' : 'warning'}>
             {ready}
@@ -297,14 +287,14 @@ const WorkloadDeployments: React.FC = () => {
         <Title level={4}>Deployment</Title>
         <Space>
           <Select
-            value={selectedCluster}
+            value={selectedCluster || undefined}
             onChange={setSelectedCluster}
             style={{ width: 200 }}
             placeholder="选择集群"
-            options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
+            options={clusters.map(c => ({ label: clusterName(c), value: c.id }))}
           />
           <Select
-            value={selectedNamespace}
+            value={selectedNamespace || undefined}
             onChange={setSelectedNamespace}
             style={{ width: 150 }}
             placeholder="所有命名空间"
@@ -321,7 +311,7 @@ const WorkloadDeployments: React.FC = () => {
           <Button icon={<SyncOutlined />} onClick={fetchDeployments}>
             刷新
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => navigate('/workloads/deployments/create')}>
+          <Button type="primary" disabled={!selectedCluster} icon={<PlusOutlined />} onClick={() => navigate('/workloads/deployments/create?'+query)}>
             创建
           </Button>
         </Space>
@@ -363,14 +353,14 @@ const WorkloadDeployments: React.FC = () => {
       >
         <Form form={form} layout="vertical" onFinish={handleScaleSubmit}>
           <Form.Item label="Deployment">
-            <Input value={selectedDeployment?.name} disabled />
+            <Input value={label+" / "+selectedDeployment?.namespace+" / "+selectedDeployment?.name} disabled />
           </Form.Item>
           <Form.Item
             name="replicas"
             label="副本数"
             rules={[{ required: true, message: '请输入副本数' }]}
           >
-            <Input type="number" min={0} max={100} />
+            <InputNumber min={0} max={100} precision={0} />
           </Form.Item>
         </Form>
       </Modal>

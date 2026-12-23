@@ -739,7 +739,8 @@ func (h *EnterpriseHandler) Analytics(c *gin.Context) {
 }
 
 func (h *EnterpriseHandler) Overview(c *gin.Context) {
-	var active, critical, acknowledged, resolved int64
+	var active, critical, acknowledged, resolved, pending int64
+	h.db.Model(&model.Incident{}).Where("status = ?", "open").Count(&pending)
 	h.db.Model(&model.Incident{}).Where("status IN ?", []string{"open", "firing"}).Count(&active)
 	h.db.Model(&model.Incident{}).Where("status IN ? AND severity IN ?", []string{"open", "firing"}, []string{"critical", "high"}).Count(&critical)
 	h.db.Model(&model.Incident{}).Where("status = ?", "acknowledged").Count(&acknowledged)
@@ -747,7 +748,7 @@ func (h *EnterpriseHandler) Overview(c *gin.Context) {
 	var firing, resolvedAlerts int64
 	h.db.Model(&model.AlertHistory{}).Where("status = ?", "firing").Count(&firing)
 	h.db.Model(&model.AlertHistory{}).Where("status = ?", "resolved").Count(&resolvedAlerts)
-	response.Success(c, gin.H{"active_incidents": active, "critical_incidents": critical, "acknowledged_incidents": acknowledged, "resolved_incidents": resolved, "firing_alerts": firing, "resolved_alerts": resolvedAlerts})
+	response.Success(c, gin.H{"active_incidents": active, "critical_incidents": critical, "acknowledged_incidents": acknowledged, "pending_incidents": pending, "resolved_incidents": resolved, "firing_alerts": firing, "resolved_alerts": resolvedAlerts})
 }
 
 func (h *EnterpriseHandler) GenerateIncidentAIReport(c *gin.Context) {

@@ -62,7 +62,7 @@ const ClusterList: React.FC = () => {
   const handleCreate = () => {
     setEditingCluster(null)
     form.resetFields()
-    form.setFieldsValue({ environment: 'production' })
+    form.setFieldsValue({ environment: undefined })
     setModalVisible(true)
   }
 
@@ -93,7 +93,7 @@ const ClusterList: React.FC = () => {
         message.success('集群更新成功')
       } else {
         await createCluster(values)
-        message.success('集群添加成功')
+        message.info('集群配置已保存，正在检查连接。请在列表确认状态为已连接。')
       }
       setModalVisible(false)
       form.resetFields()
@@ -299,7 +299,7 @@ const ClusterList: React.FC = () => {
           </Form.Item>
           <Form.Item
             name="kubeconfig"
-            label="Kubeconfig"
+            label="Kubeconfig" extra="由集群管理员提供。仅使用已验证来源的配置，并确保平台可以访问集群地址。"
             rules={[{ required: !editingCluster, message: '请粘贴 kubeconfig 内容' }]}
           >
             <TextArea rows={8} placeholder={editingCluster ? '留空则保持原有 kubeconfig 不变' : '请粘贴 kubeconfig 文件内容'} />
@@ -308,7 +308,7 @@ const ClusterList: React.FC = () => {
             <Input placeholder="多个标签用逗号分隔" />
           </Form.Item>
           <Form.Item name="environment" label="环境" rules={[{ required: true, message: '请选择环境' }]}>
-            <Select options={[{ value: 'production', label: '生产' }, { value: 'staging', label: '预发' }, { value: 'development', label: '开发' }]} />
+            <Select placeholder="请选择环境" options={[{ value: 'production', label: '生产' }, { value: 'staging', label: '预发' }, { value: 'development', label: '开发' }]} />
           </Form.Item>
         </Form>
       </Modal>

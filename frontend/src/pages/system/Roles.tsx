@@ -25,7 +25,7 @@ import {
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import type { DataNode } from 'antd/es/tree'
-import { getRoles, createRole, updateRole, deleteRole, getResourceTypes, getActionTypes } from '../../api/system'
+import { getRoles, createRole, updateRole, deleteRole, getResourceTypes, getActionTypes, getRoleTemplates } from '../../api/system'
 
 const { Title, Text } = Typography
 
@@ -150,6 +150,14 @@ const SystemRoles: React.FC = () => {
     } finally {
       setLoading(false)
     }
+  }
+
+  const usePublisherTemplate = async () => {
+    const {data} = await getRoleTemplates()
+    const template = data['app-publisher']
+    if(!template) { message.warning('未找到应用发布者模板');return }
+    form.setFieldsValue({name:'app-publisher',description:'仅在授权项目空间发布、维护和卸载应用'})
+    setCheckedKeys(template.flatMap(entry=>entry.actions.map(a=>entry.resource+':'+a)))
   }
 
   const handleCreate = () => {
@@ -393,6 +401,10 @@ const SystemRoles: React.FC = () => {
         width={800}
       >
         <Form form={form} layout="vertical" onFinish={handleSubmit}>
+          {modalType==='create'&&<Space direction="vertical" style={{marginBottom:16}}>
+            <Button onClick={usePublisherTemplate}>使用应用发布者模板</Button>
+            <Text type="secondary">用于发布和卸载应用，不含删卷权限。保存后请单独为用户授予目标集群和项目空间的写入权限。</Text>
+          </Space>}
           <Row gutter={24}>
             <Col span={12}>
               <Form.Item

@@ -12,6 +12,7 @@ export interface PV {
 }
 
 export interface PVC {
+  uid: string
   name: string
   namespace: string
   status: string
@@ -104,15 +105,15 @@ export const getPVCs = (clusterId: number, namespace?: string) => {
 }
 
 export const createPVC = (clusterId: number, data: CreatePVCRequest) => {
-  return post(`/clusters/${clusterId}/workloads/pvcs`, data)
+  return post(`/clusters/${clusterId}/workloads/pvcs?ns=${encodeURIComponent(data.namespace)}`, data)
 }
 
 export const updatePVC = (clusterId: number, namespace: string, name: string, data: UpdatePVCRequest) => {
   return put(`/clusters/${clusterId}/workloads/pvcs/${namespace}/${name}`, data)
 }
 
-export const deletePVC = (clusterId: number, namespace: string, name: string) => {
-  return del(`/clusters/${clusterId}/workloads/pvcs/${namespace}/${name}`)
+export const deletePVC = (clusterId: number, namespace: string, name: string, uid:string, confirmed:string) => {
+  return del(`/clusters/${clusterId}/workloads/pvcs/${namespace}/${name}`, {headers:{"X-Volume-UID":uid,"X-Confirm-Volume":confirmed}})
 }
 
 // StorageClass

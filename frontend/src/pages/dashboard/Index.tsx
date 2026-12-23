@@ -23,6 +23,7 @@ const MODULE_REFRESH_MS = 20000
 
 const Dashboard: React.FC = () => {
   const navigate = useNavigate()
+  const [clusterTotal,setClusterTotal] = useState(0)
   const [clusters, setClusters] = useState<Cluster[]>([])
   const [overview, setOverview] = useState<ClusterOverview | null>(null)
   const [loading, setLoading] = useState(false)
@@ -56,6 +57,7 @@ const Dashboard: React.FC = () => {
     try {
       const res = await getClusterList(1, 5)
       setClusters(res.data || [])
+      setClusterTotal(res.total ?? res.data?.length ?? 0)
       if (res.data && res.data.length > 0) {
         setSelectedCluster(res.data[0].id)
       }
@@ -133,9 +135,12 @@ const Dashboard: React.FC = () => {
 
   return (
     <div>
-      <Title level={4} style={{ marginBottom: 24 }}>
-        仪表盘
-      </Title>
+      <Space wrap style={{marginBottom: 18}}>
+        <Title level={4} style={{margin:0}}>仪表盘</Title>
+        <Button type="primary" onClick={()=>navigate('/apps')}>进入应用中心</Button>
+        {selectedCluster > 0 && <Text type="secondary">资源统计来自 {clusters.find(c=>c.id===selectedCluster)?.name}</Text>}
+        {!loading && !clusterTotal && <Text>暂无可用环境，请接入集群或联系管理员开通授权。</Text>}
+      </Space>
 
       {enabledMods.length > 0 && (
         <Card
@@ -189,7 +194,7 @@ const Dashboard: React.FC = () => {
           <Card hoverable>
             <Statistic
               title="集群总数"
-              value={overview?.node_count || clusters.length}
+              value={clusterTotal}
               prefix={<ClusterOutlined style={{ color: '#1890ff' }} />}
             />
           </Card>

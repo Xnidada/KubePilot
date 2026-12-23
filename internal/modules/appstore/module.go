@@ -5,12 +5,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/kubepilot/kubepilot/internal/authz"
+	"github.com/kubepilot/kubepilot/internal/handler/appcenter"
 	"github.com/kubepilot/kubepilot/internal/model"
 	"github.com/kubepilot/kubepilot/internal/module"
+	"github.com/kubepilot/kubepilot/internal/pkg/response"
 	"gorm.io/gorm"
 )
 
-// Module owns appstore models and menu metadata. HTTP APIs are not implemented yet.
+// Module publishes the bundled application catalog.
 type Module struct {
 	module.Base
 	db *gorm.DB
@@ -21,8 +23,8 @@ func New() *Module { return &Module{} }
 func (m *Module) Meta() module.Metadata {
 	return module.Metadata{
 		Name:          "appstore",
-		Version:       "0.1.0",
-		Description:   "Application store (Helm templates) — shell module",
+		Version:       "1.0.0",
+		Description:   "应用商店与内置安装模板",
 		MultiInstance: module.MultiInstanceAll,
 	}
 }
@@ -48,7 +50,7 @@ func (m *Module) Menus() []module.MenuItem {
 }
 
 func (m *Module) RegisterPolicies(reg *authz.Registry) {
-	// No HTTP routes yet.
+	reg.MustRegister("GET", "/api/v1/appstore/templates", authz.Policy{Resource: "appstore", Action: "view", Scope: authz.ScopePlatform})
 }
 
 func (m *Module) Start(ctx context.Context, host *module.Host) error {
@@ -59,32 +61,12 @@ func (m *Module) Start(ctx context.Context, host *module.Host) error {
 }
 
 func (m *Module) StatusDetails(ctx context.Context) map[string]any {
-	if m.db == nil {
-		return map[string]any{
-			"api_ready": false,
-			"note":      "shell module — HTTP APIs not implemented",
-		}
-	}
-	var templates, enabledTemplates, deployments, repos, enabledRepos int64
-	_ = m.db.Model(&model.AppTemplate{}).Count(&templates).Error
-	_ = m.db.Model(&model.AppTemplate{}).Where("enabled = ?", true).Count(&enabledTemplates).Error
-	_ = m.db.Model(&model.AppDeployment{}).Count(&deployments).Error
-	_ = m.db.Model(&model.ChartRepository{}).Count(&repos).Error
-	_ = m.db.Model(&model.ChartRepository{}).Where("enabled = ?", true).Count(&enabledRepos).Error
-	return map[string]any{
-		"api_ready":          false,
-		"templates":          templates,
-		"enabled_templates":  enabledTemplates,
-		"deployments":        deployments,
-		"chart_repos":        repos,
-		"enabled_chart_repos": enabledRepos,
-		"note":               "shell module — HTTP APIs not implemented",
-	}
+	return map[string]interface{}{"api_ready": true, "templates": len(appcenter.Catalog), "enabled_templates": len(appcenter.Catalog)}
 }
 
 func (m *Module) RegisterRoutes(ctx *module.Context, protected *gin.RouterGroup) {
 	if m.db == nil && ctx != nil && ctx.Host != nil {
 		m.db = ctx.Host.DB
 	}
-	// Placeholder for future Helm appstore APIs.
+	protected.GET("/appstore/templates", func(c *gin.Context) { response.Success(c, appcenter.Catalog) })
 }

@@ -375,7 +375,12 @@ const Alerts: React.FC = () => {
   const handleAcknowledgeIncident = async (id: number) => { try { await acknowledgeIncident(id); message.success('事件已确认'); fetchIncidents(incidentPage) } catch { message.error('确认事件失败') } }
   const handleAssignIncident = async (id: number) => { const raw = window.prompt('请输入分派用户 ID，留空表示取消分派'); if (raw === null) return; try { await assignIncident(id, raw.trim() ? Number(raw) : undefined); message.success('事件分派已更新'); fetchIncidents(incidentPage) } catch { message.error('事件分派失败') } }
   const handleEscalateIncident = async (id: number) => { try { await escalateIncident(id, { reason: '控制台人工升级' }); message.success('事件已升级'); fetchIncidents(incidentPage) } catch { message.error('事件升级失败') } }
-  const handleIncidentAI = async (id: number) => { try { await generateIncidentAIReport(id); message.success('AI 事件分析已开始') } catch { message.error('启动 AI 分析失败') } }
+  useEffect(()=>{
+    if(activeTab!=='incidents'||!incidents.some(v=>v.ai_status==='pending'))return
+    const timer=window.setTimeout(()=>void fetchIncidents(incidentPage),5000)
+    return ()=>window.clearTimeout(timer)
+  },[incidents,activeTab,incidentPage,fetchIncidents])
+  const handleIncidentAI = async (id: number) => { try { await generateIncidentAIReport(id); void fetchIncidents(incidentPage); message.success('AI 事件分析已开始') } catch { message.error('启动 AI 分析失败') } }
   const handleCreateMaintenanceWindow = async () => {
     const starts = new Date()
     const ends = new Date(starts.getTime() + 60 * 60 * 1000)
@@ -562,7 +567,10 @@ const Alerts: React.FC = () => {
     { title: '升级级别', dataIndex: 'escalation_level', key: 'escalation_level', render: (v) => `L${v || 0}` },
     { title: '首次发现', dataIndex: 'first_seen_at', key: 'first_seen_at', render: (v) => new Date(v).toLocaleString() },
     { title: '最近发现', dataIndex: 'last_seen_at', key: 'last_seen_at', render: (v) => new Date(v).toLocaleString() },
-    { title: '操作', key: 'actions', render: (_, row) => <Space><Button size="small" onClick={() => handleAcknowledgeIncident(row.id)} disabled={row.status !== 'open'}>确认</Button><Button size="small" onClick={() => handleAssignIncident(row.id)}>分派</Button><Button size="small" onClick={() => handleEscalateIncident(row.id)}>升级</Button><Button size="small" onClick={() => handleIncidentAI(row.id)}>AI 分析</Button></Space> },
+    { title: '操作', key: 'actions', render: (_, row) => <Space><Button size="small" onClick={() => handleAcknowledgeIncident(row.id)} disabled={row.status !== 'open'}>确认</Button><Button size="small" onClick={() => handleAssignIncident(row.id)}>分派</Button><Button size="small" onClick={() => handleEscalateIncident(row.id)}>升级</Button>{row.ai_status==='completed'&&row.ai_report&&<Button size="small" onClick={()=>Modal.info({title:row.title,width:760,content:<div style={{whiteSpace:'pre-wrap',maxHeight:'65vh',overflow:'auto'}}>{row.ai_report}</div>})}>查看报告</Button>}
+      {row.ai_status==='failed'&&<Tag color="error">分析失败，请检查模型配置</Tag>}
+      {row.ai_status==='unavailable'&&<Tag color="warning">未启用 AI 模型</Tag>}
+      <Button size="small" disabled={row.ai_status==='pending'} onClick={() => handleIncidentAI(row.id)}>{row.ai_status==='pending'?'分析中':'AI 分析'}</Button></Space> },
   ]
 
   const metricColumns: ColumnsType<MetricDefinition> = [
@@ -622,7 +630,7 @@ const Alerts: React.FC = () => {
                   <Space wrap size="large">
                     <Card><Statistic title="活跃事件" value={overview.active_incidents || 0} /></Card>
                     <Card><Statistic title="高优先级事件" value={overview.critical_incidents || 0} valueStyle={{ color: '#cf1322' }} /></Card>
-                    <Card><Statistic title="待确认事件" value={overview.acknowledged_incidents || 0} /></Card>
+                    <Card><Statistic title="待确认事件" value={overview.pending_incidents || 0} /></Card>
                     <Card><Statistic title="触发告警" value={overview.firing_alerts || 0} /></Card>
                     <Card><Statistic title="已恢复告警" value={overview.resolved_alerts || 0} /></Card>
                   </Space>

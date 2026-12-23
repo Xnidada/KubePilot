@@ -1,3 +1,5 @@
+import { useLocation } from 'react-router-dom'
+import { allClusters, clusterName } from '../apps/scope'
 import { useState, useRef, useEffect } from 'react'
 import {
   Input,
@@ -31,7 +33,7 @@ import {
   WarningOutlined,
   ReloadOutlined,
 } from '@ant-design/icons'
-import { getClusterList, Cluster } from '../../api/cluster'
+import { Cluster } from '../../api/cluster'
 import {
   agentChatStream,
   cancelPendingActions,
@@ -362,7 +364,9 @@ const AIAgent: React.FC = () => {
     isActiveConversation,
   } = useConversations()
 
-  const [inputValue, setInputValue] = useState('')
+  const source = useLocation()
+  const wantedCluster = Number(new URLSearchParams(source.search).get('cluster'))
+  const [inputValue, setInputValue] = useState<string>(() => typeof source.state?.question==='string'?source.state.question:'')
   const [loading, setLoading] = useState(false)
   const [thinkingSeconds, setThinkingSeconds] = useState(0)
   const [clusters, setClusters] = useState<Cluster[]>([])
@@ -487,9 +491,10 @@ const AIAgent: React.FC = () => {
 
   const fetchClusters = async () => {
     try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data?.length > 0) setSelectedCluster(res.data[0].id)
+      const list=await allClusters()
+      setClusters(list)
+      const target = wantedCluster ? list.find(c=>c.id===wantedCluster) : list.length===1 ? list[0] : undefined
+      if(target)setSelectedCluster(target.id)
     } catch (error) {
       console.error('Failed to fetch clusters:', error)
     }
@@ -1109,7 +1114,7 @@ const AIAgent: React.FC = () => {
               onChange={setSelectedCluster}
               style={{ width: 200 }}
               placeholder="选择集群"
-              options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
+              options={clusters.map(c => ({ label: clusterName(c), value: c.id }))}
               disabled={msgSelectMode}
             />
             {activeId && hasMessages && (

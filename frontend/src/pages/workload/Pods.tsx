@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useRef, useEffect, useState, useCallback } from 'react'
 import { Card, Table, Button, Space, Typography, Select, Input, Tooltip, Modal, Form, message } from 'antd'
 import {
   SyncOutlined,
@@ -10,8 +10,12 @@ import {
   FolderOutlined,
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { getPods, createPod, deletePod, Pod, getNamespaceNames, batchOperation } from '../../api/workload'
-import { getClusterList, Cluster } from '../../api/cluster'
+import { getPods, createPod, deletePod, Pod, batchOperation } from '../../api/workload'
+import { useWorkloadScope } from '../../hooks/useWorkloadScope'
+import { useNavigate } from 'react-router-dom'
+import { useAuthStore } from '../../stores/auth'
+import { podIssue } from '../apps/logic'
+import { clusterName } from '../apps/scope'
 import StatusTag from '../../components/StatusTag'
 import LogViewer from '../../components/LogViewer'
 import PodFileManager from '../../components/PodFileManager'
@@ -22,12 +26,13 @@ const { Title, Text } = Typography
 
 
 const WorkloadPods: React.FC = () => {
+  const nav=useNavigate()
+  const canAI=useAuthStore(s=>s.hasPermission('aiops','execute'))
   const [pods, setPods] = useState<Pod[]>([])
   const [loading, setLoading] = useState(false)
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [namespaces, setNamespaces] = useState<string[]>([])
-  const [selectedNamespace, setSelectedNamespace] = useState<string>('')
+  const { clusters, selectedCluster, selectedNamespace, namespaces, setSelectedCluster, setSelectedNamespace, label } = useWorkloadScope()
+  const sequence = useRef(0)
+
   const [searchText, setSearchText] = useState('')
   const [createModalVisible, setCreateModalVisible] = useState(false)
   const [logVisible, setLogVisible] = useState(false)
@@ -37,31 +42,22 @@ const WorkloadPods: React.FC = () => {
   const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([])
   const [createForm] = Form.useForm()
 
-  useEffect(() => { fetchClusters() }, [])
-  useEffect(() => { if (selectedCluster) { fetchNamespaces(); fetchPods() } }, [selectedCluster, selectedNamespace])
-
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data?.length > 0) setSelectedCluster(res.data[0].id)
-    } catch (e) { console.error(e) }
-  }
-
-  const fetchNamespaces = async () => {
-    try {
-      const res = await getNamespaceNames(selectedCluster)
-      setNamespaces(res.data || [])
-    } catch (e) { console.error(e) }
-  }
+  useEffect(() => {
+    sequence.current++
+    setPods([])
+    setSelectedRowKeys([])
+    if (selectedCluster) void fetchPods()
+  }, [selectedCluster, selectedNamespace])
 
   const fetchPods = useCallback(async () => {
+    if (!selectedCluster) return
+    const request = ++sequence.current
     setLoading(true)
     try {
       const res = await getPods(selectedCluster, selectedNamespace || undefined)
-      setPods(res.data || [])
+      if (sequence.current === request) setPods(res.data || [])
     } catch (e) { console.error(e) }
-    finally { setLoading(false) }
+    finally { if (sequence.current === request) setLoading(false) }
   }, [selectedCluster, selectedNamespace])
 
   // Auto-refresh when there are terminating pods
@@ -81,7 +77,14 @@ const WorkloadPods: React.FC = () => {
     } catch (e) { message.error('创建失败') }
   }
 
-  const handleDelete = async (record: Pod) => {
+  const handleDelete=(record:Pod)=>Modal.confirm({
+    title:'删除这个实例？',okText:'确认删除',okType:'danger',cancelText:'取消',
+    content:<><p>{label} / {record.namespace} / {record.name}</p>
+    <p>{record.owner?'由 '+record.owner+' 管理，控制器可能会重新创建实例。':'未检测到所属控制器，删除后可能不会自动恢复。'}</p>
+    <p>临时文件会丢失，单实例服务可能中断。</p></>,
+    onOk:()=>removePod(record),
+  })
+  const removePod = async (record: Pod) => {
     try {
       await deletePod(selectedCluster, record.namespace, record.name)
       message.success('删除成功')
@@ -96,7 +99,7 @@ const WorkloadPods: React.FC = () => {
     }
     Modal.confirm({
       title: '批量删除',
-      content: `确定要删除选中的 ${selectedRowKeys.length} 个 Pod 吗？`,
+      content: <div>{label} · 临时文件将丢失，控制器可能重建实例，服务可能中断。{selectedRowKeys.map(v=><p key={v}>{v}</p>)}</div>,
       okText: '删除',
       okType: 'danger',
       onOk: async () => {
@@ -105,8 +108,9 @@ const WorkloadPods: React.FC = () => {
           return { kind: 'Pod', name, namespace }
         })
         try {
-          await batchOperation({ cluster_id: selectedCluster, resources, action: 'delete' })
-          message.success(`已删除 ${resources.length} 个 Pod`)
+          const {data} = await batchOperation({ cluster_id: selectedCluster, resources, action: 'delete' })
+          if(data.failed) Modal.warning({title:'部分操作失败',content:data.results.filter(v=>v.status==='failed').map(v=><p key={v.ns+'/'+v.name}>{v.ns}/{v.name}</p>)})
+          else message.info(`已提交删除 ${data.success} 个 Pod`)
           setSelectedRowKeys([])
           fetchPods()
         } catch (e) {
@@ -139,6 +143,14 @@ const WorkloadPods: React.FC = () => {
       title: '操作', key: 'action', width: 200,
       render: (_, record) => (
         <Space size="small">
+          <Button size="small" onClick={()=>{
+            const item=podIssue({...record,reason:''})
+            Modal.info({title:item?.title||'实例诊断', content:<>
+              <p>{label} / {record.namespace} / {record.name}</p><p>{record.status} · 就绪 {record.ready} · 重启 {record.restarts}</p>
+              <p>{item?.next||'未发现常见启动异常，请结合应用访问入口和日志判断。'}</p>
+              {canAI&&<Button onClick={()=>{Modal.destroyAll();nav('/aiops/diagnosis?cluster='+selectedCluster+'&ns='+record.namespace,{state:{type:'pod',name:record.name}})}}>AI 深入分析</Button>}
+            </>})
+          }}>诊断</Button>
           <Tooltip title="日志">
             <Button type="link" icon={<FileTextOutlined />} onClick={() => { setSelectedPod(record); setLogVisible(true) }} />
           </Tooltip>
@@ -161,8 +173,8 @@ const WorkloadPods: React.FC = () => {
       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
         <Title level={4}>Pod</Title>
         <Space>
-          <Select value={selectedCluster} onChange={setSelectedCluster} style={{ width: 200 }} options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
-          <Select value={selectedNamespace} onChange={setSelectedNamespace} style={{ width: 150 }} placeholder="所有命名空间" allowClear options={namespaces.map(ns => ({ label: ns, value: ns }))} />
+          <Select value={selectedCluster || undefined} onChange={setSelectedCluster} style={{ width: 200 }} options={clusters.map(c => ({ label: clusterName(c), value: c.id }))} />
+          <Select value={selectedNamespace || undefined} onChange={setSelectedNamespace} style={{ width: 150 }} placeholder="所有命名空间" allowClear options={namespaces.map(ns => ({ label: ns, value: ns }))} />
           <Input placeholder="搜索..." prefix={<SearchOutlined />} value={searchText} onChange={(e) => setSearchText(e.target.value)} style={{ width: 200 }} />
           <Button icon={<SyncOutlined />} onClick={fetchPods}>刷新</Button>
           <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalVisible(true)}>创建</Button>

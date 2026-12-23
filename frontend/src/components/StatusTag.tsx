@@ -16,6 +16,11 @@ const StatusTag: React.FC<StatusTagProps> = ({ status }) => {
   const getStatusConfig = (status: string) => {
     const config: Record<string, { color: string; icon: React.ReactNode; text: string }> = {
       // 通用状态
+      Stopped: { color: 'default', icon: <ClockCircleOutlined />, text: '已暂停' },
+      RolloutPaused: { color: 'warning', icon: <ClockCircleOutlined />, text: '暂停更新' },
+      ImagePullBackOff: { color:'error',icon:<CloseCircleOutlined/>,text:'镜像下载失败' },
+      ErrImagePull: { color:'error',icon:<CloseCircleOutlined/>,text:'镜像拉取错误' },
+      CreateContainerConfigError:{color:'error',icon:<CloseCircleOutlined/>,text:'容器配置不完整'},
       Active: { color: 'success', icon: <CheckCircleOutlined />, text: 'Active' },
       Running: { color: 'success', icon: <CheckCircleOutlined />, text: 'Running' },
       Ready: { color: 'success', icon: <CheckCircleOutlined />, text: 'Ready' },

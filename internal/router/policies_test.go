@@ -23,6 +23,17 @@ func TestProtectedRoutesHaveExplicitPolicies(t *testing.T) {
 
 	required := []string{
 		"GET /api/v1/clusters",
+		"GET /api/v1/appstore/templates",
+		"GET /api/v1/clusters/:id/workloads/apps/:ns/options",
+		"POST /api/v1/clusters/:id/workloads/apps/:ns/deploy",
+		"POST /api/v1/clusters/:id/workloads/apps/:ns/preview",
+		"POST /api/v1/clusters/:id/workloads/apps/:ns/credentials",
+		"GET /api/v1/clusters/:id/workloads/apps/:ns/detail/:name",
+		"PUT /api/v1/clusters/:id/workloads/apps/:ns/detail/:name",
+		"POST /api/v1/clusters/:id/workloads/apps/:ns/detail/:name/network",
+		"POST /api/v1/clusters/:id/workloads/apps/:ns/detail/:name/scale-policy",
+		"POST /api/v1/clusters/:id/workloads/apps/:ns/detail/:name/remove",
+		"GET /api/v1/clusters/:id/workloads/apps/:ns/detail/:name/dns",
 		"GET /api/v1/clusters/:id/workloads/deployments",
 		"GET /api/v1/clusters/:id/workloads/deployments/:ns/:name",
 		"GET /api/v1/clusters/:id/workloads/gateway-api",

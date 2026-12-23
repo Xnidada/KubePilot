@@ -1,6 +1,7 @@
 import { lazy, type ComponentType } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import { Button } from 'antd'
+import { useExpert } from './stores/mode'
 import MainLayout from './layouts/MainLayout'
 import Login from './pages/Login'
 import { useAuthStore } from './stores/auth'
@@ -18,6 +19,11 @@ function lazyPage(load: () => Promise<{ default: ComponentType }>) {
   return lazy(() => load().catch(() => ({ default: PageLoadFailed })))
 }
 
+const ApplicationCenter = lazyPage(() => import('./pages/apps/Index'))
+function Home() {
+  const expert = useExpert()
+  return <Navigate to={expert ? '/dashboard' : '/apps'} replace />
+}
 const Dashboard = lazyPage(() => import('./pages/dashboard/Index'))
 const ClusterList = lazyPage(() => import('./pages/cluster/List'))
 const ClusterDetail = lazyPage(() => import('./pages/cluster/Detail'))
@@ -90,7 +96,8 @@ function App() {
           </PrivateRoute>
         }
       >
-        <Route index element={<Navigate to="/dashboard" replace />} />
+        <Route index element={<Home />} />
+        <Route path="apps/*" element={<ApplicationCenter />} />
         <Route path="dashboard" element={<Dashboard />} />
         <Route path="clusters" element={<ClusterList />} />
         <Route path="clusters/:id" element={<ClusterDetail />} />

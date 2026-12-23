@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useRef, useEffect, useState } from 'react'
 import {
   Card,
   Table,
@@ -25,54 +25,28 @@ import {
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { getIngresses, createIngress, deleteIngress, Ingress } from '../../api/resources'
-import { getClusterList, Cluster } from '../../api/cluster'
-import { getNamespaceNames, getServices } from '../../api/workload'
+import { useWorkloadScope } from '../../hooks/useWorkloadScope'
+import { clusterName } from '../apps/scope'
+import { getServices } from '../../api/workload'
 
 const { Title, Text } = Typography
 
 const IngressManagement: React.FC = () => {
   const [ingresses, setIngresses] = useState<Ingress[]>([])
   const [loading, setLoading] = useState(false)
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [namespaces, setNamespaces] = useState<string[]>([])
+  const { clusters, selectedCluster, selectedNamespace, namespaces, setSelectedCluster, setSelectedNamespace } = useWorkloadScope()
+  const sequence = useRef(0)
   const [services, setServices] = useState<any[]>([])
-  const [selectedNamespace, setSelectedNamespace] = useState<string>('')
   const [searchText, setSearchText] = useState('')
   const [createModalVisible, setCreateModalVisible] = useState(false)
   const [form] = Form.useForm()
 
   useEffect(() => {
-    fetchClusters()
-  }, [])
+    sequence.current++
+    setIngresses([])
 
-  useEffect(() => {
-    if (selectedCluster) {
-      fetchNamespaces()
-      fetchIngresses()
-    }
+    if (selectedCluster) void fetchIngresses()
   }, [selectedCluster, selectedNamespace])
-
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data && res.data.length > 0) {
-        setSelectedCluster(res.data[0].id)
-      }
-    } catch (error) {
-      console.error('Failed to fetch clusters:', error)
-    }
-  }
-
-  const fetchNamespaces = async () => {
-    try {
-      const res = await getNamespaceNames(selectedCluster)
-      setNamespaces(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch namespaces:', error)
-    }
-  }
 
   const fetchServices = async (namespace: string) => {
     try {
@@ -84,14 +58,16 @@ const IngressManagement: React.FC = () => {
   }
 
   const fetchIngresses = async () => {
+    if (!selectedCluster) return
+    const request = ++sequence.current
     setLoading(true)
     try {
       const res = await getIngresses(selectedCluster, selectedNamespace || undefined)
-      setIngresses(res.data || [])
+      if (sequence.current === request) setIngresses(res.data || [])
     } catch (error) {
       console.error('Failed to fetch ingresses:', error)
     } finally {
-      setLoading(false)
+      if (sequence.current === request) setLoading(false)
     }
   }
 
@@ -194,14 +170,14 @@ const IngressManagement: React.FC = () => {
         <Title level={4}>Ingress</Title>
         <Space>
           <Select
-            value={selectedCluster}
+            value={selectedCluster || undefined}
             onChange={setSelectedCluster}
             style={{ width: 200 }}
             placeholder="选择集群"
-            options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
+            options={clusters.map(c => ({ label: clusterName(c), value: c.id }))}
           />
           <Select
-            value={selectedNamespace}
+            value={selectedNamespace || undefined}
             onChange={setSelectedNamespace}
             style={{ width: 150 }}
             placeholder="所有命名空间"

@@ -169,7 +169,11 @@ func (s *Service) Delete(id uint) error {
 }
 
 func (s *Service) List(page, size int) ([]ClusterResponse, int64, error) {
-	clusters, total, err := s.clusterRepo.List(page, size)
+	return s.ListAllowed(page, size, nil)
+}
+
+func (s *Service) ListAllowed(page, size int, ids []uint) ([]ClusterResponse, int64, error) {
+	clusters, total, err := s.clusterRepo.ListAllowed(page, size, ids)
 	if err != nil {
 		return nil, 0, err
 	}

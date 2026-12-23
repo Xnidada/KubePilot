@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import DeploymentContainerFields from './DeploymentContainerFields'
+import { useEffect, useState, useRef } from 'react'
 import {
   Modal,
   Form,
@@ -41,12 +42,17 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
   name,
 }) => {
   const [form] = Form.useForm()
+  const dirty=useRef(new Set<string>())
+  const original=useRef<DeploymentDetail | null>(null)
   const [loading, setLoading] = useState(false)
   const [fetching, setFetching] = useState(false)
   const [associatedServices, setAssociatedServices] = useState<any[]>([])
 
   useEffect(() => {
     if (visible) {
+      dirty.current.clear()
+      original.current=null
+      form.resetFields()
       fetchDeploymentDetail()
       fetchAssociatedServices()
     }
@@ -88,6 +94,7 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
   }
 
   const populateForm = (data: DeploymentDetail) => {
+    original.current=data
     // 转换标签为字符串格式
     const labelsStr = data.labels ? Object.entries(data.labels)
       .filter(([k]) => k !== 'app')
@@ -117,12 +124,14 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
         liveness_probe_type: c.liveness_probe?.probe_type,
         liveness_http_path: c.liveness_probe?.http_get?.path,
         liveness_http_port: c.liveness_probe?.http_get?.port,
+        liveness_tcp_port: c.liveness_probe?.tcp_socket?.port,
         readiness_probe_enabled: !!c.readiness_probe,
         readiness_probe_type: c.readiness_probe?.probe_type,
         readiness_http_path: c.readiness_probe?.http_get?.path,
         readiness_http_port: c.readiness_probe?.http_get?.port,
+        readiness_tcp_port: c.readiness_probe?.tcp_socket?.port,
       })),
-      volumes: data.volumes || [],
+      volumes: (data.volumes||[]).map(v=>({...v,host_path:v.host_path?.path,configmap_name:v.configmap,secret_name:v.secret,empty_dir_size:v.empty_dir?.size_limit})),
       node_selector: nodeSelectorStr,
       tolerations: data.tolerations || [],
       service_account_name: data.service_account_name,
@@ -134,6 +143,12 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
   }
 
   const handleSubmit = async (values: any) => {
+    if (!original.current) {message.error('未能读取原始配置，已取消更新');return}
+    if(dirty.current.has('replicas')&&values.replicas===0){
+      Modal.confirm({title:'确认暂停服务？',content:namespace+'/'+name+' 的实例数将变为 0。',okType:'danger',okText:'确认停服',onOk:()=>submit(values)})
+    }else await submit(values)
+  }
+  const submit=async(values:any)=>{
     setLoading(true)
     try {
       const convertTagsToObject = (tags: string): Record<string, string> | undefined => {
@@ -150,6 +165,7 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
 
       const request: any = {
         replicas: values.replicas,
+        confirm_stop: values.replicas===0,
         labels: convertTagsToObject(values.labels),
         max_surge: values.max_surge,
         max_unavailable: values.max_unavailable,
@@ -173,15 +189,17 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
           env: (c.env || []).map((e: any) => ({
             name: e.name,
             value: e.value,
+            value_from: e.value ? undefined : e.value_from || original.current?.containers.find(old=>old.name===c.name)?.env?.find(prev=>prev.name===e.name)?.value_from,
           })),
           volume_mounts: (c.volume_mounts || []).map((m: any) => ({
             name: m.name,
             mount_path: m.mount_path,
+            sub_path: m.sub_path,
             read_only: m.read_only,
           })),
           liveness_probe: c.liveness_probe_enabled ? {
             probe_type: c.liveness_probe_type || 'http',
-            http_get: c.liveness_probe_type === 'http' ? {
+            http_get: (!c.liveness_probe_type || c.liveness_probe_type === 'http') ? {
               path: c.liveness_http_path || '/',
               port: c.liveness_http_port || 8080,
             } : undefined,
@@ -193,7 +211,7 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
           } : undefined,
           readiness_probe: c.readiness_probe_enabled ? {
             probe_type: c.readiness_probe_type || 'http',
-            http_get: c.readiness_probe_type === 'http' ? {
+            http_get: (!c.readiness_probe_type || c.readiness_probe_type === 'http') ? {
               path: c.readiness_http_path || '/',
               port: c.readiness_http_port || 8080,
             } : undefined,
@@ -247,8 +265,15 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
         }
       }
 
+      // Unvisited or untouched sections must not replace richer live objects.
+      const edited=dirty.current
+      for(const field of ['replicas','labels','containers','volumes','max_surge','max_unavailable']){
+        if(!edited.has(field))delete request[field]
+      }
+      if(!edited.has('node_selector')&&!edited.has('tolerations'))delete request.scheduling
+      if(!['service_account_name','termination_grace_period','dns_policy','host_network','restart_policy'].some(k=>edited.has(k)))delete request.advanced
       await updateDeployment(clusterId, namespace, name, request)
-      message.success('更新成功')
+      message.info('更新已提交，请确认新版本就绪和访问状态')
       onSuccess()
       onClose()
     } catch (error) {
@@ -434,19 +459,7 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
                     )}
                   </Form.List>
 
-                  <Divider orientation="left" plain>健康检查</Divider>
-                  <Row gutter={24}>
-                    <Col span={8}>
-                      <Form.Item {...restField} name={[name, 'liveness_probe_enabled']} label="存活探针" valuePropName="checked">
-                        <Switch />
-                      </Form.Item>
-                    </Col>
-                    <Col span={8}>
-                      <Form.Item {...restField} name={[name, 'readiness_probe_enabled']} label="就绪探针" valuePropName="checked">
-                        <Switch />
-                      </Form.Item>
-                    </Col>
-                  </Row>
+                  <DeploymentContainerFields index={name}/>
                 </Card>
               ))}
               <Button type="dashed" onClick={() => add()} block icon={<PlusOutlined />}>
@@ -734,8 +747,8 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
           <Spin size="large" />
         </div>
       ) : (
-        <Form form={form} layout="vertical" onFinish={handleSubmit}>
-          <Tabs items={items} />
+        <Form form={form} layout="vertical" onValuesChange={changes=>Object.keys(changes).forEach(k=>dirty.current.add(k))} onFinish={handleSubmit}>
+          <Tabs items={items.map(item => ({...item, forceRender: true}))} />
         </Form>
       )}
     </Modal>

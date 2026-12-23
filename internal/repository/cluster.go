@@ -46,11 +46,23 @@ func (r *ClusterRepository) Delete(id uint) error {
 }
 
 func (r *ClusterRepository) List(page, size int) ([]model.Cluster, int64, error) {
+	return r.ListAllowed(page, size, nil)
+}
+
+func (r *ClusterRepository) ListAllowed(page, size int, ids []uint) ([]model.Cluster, int64, error) {
 	var clusters []model.Cluster
 	var total int64
-
-	r.db.Model(&model.Cluster{}).Count(&total)
-	err := r.db.Offset((page - 1) * size).Limit(size).Order("id desc").Find(&clusters).Error
+	q := r.db.Model(&model.Cluster{})
+	if ids != nil {
+		if len(ids) == 0 {
+			return []model.Cluster{}, 0, nil
+		}
+		q = q.Where("id IN ?", ids)
+	}
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	err := q.Offset((page - 1) * size).Limit(size).Order("id desc").Find(&clusters).Error
 	if err != nil {
 		return nil, 0, err
 	}
@@ -70,12 +82,12 @@ func (r *ClusterRepository) UpdateStatus(id uint, status string) error {
 
 func (r *ClusterRepository) UpdateHealthCheck(id uint, status, version string, nodeCount int, cpuCapacity, memCapacity string) error {
 	updates := map[string]interface{}{
-		"status":               status,
-		"version":              version,
-		"node_count":           nodeCount,
-		"cpu_capacity":         cpuCapacity,
-		"memory_capacity":      memCapacity,
-		"last_health_check":    gorm.Expr("NOW()"),
+		"status":                  status,
+		"version":                 version,
+		"node_count":              nodeCount,
+		"cpu_capacity":            cpuCapacity,
+		"memory_capacity":         memCapacity,
+		"last_health_check":       gorm.Expr("NOW()"),
 		"last_health_check_error": "",
 	}
 	return r.db.Model(&model.Cluster{}).Where("id = ?", id).Updates(updates).Error

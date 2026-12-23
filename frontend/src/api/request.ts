@@ -35,6 +35,7 @@ instance.interceptors.response.use(
     return response
   },
   (error) => {
+    if (axios.isCancel(error)) return Promise.reject(error)
     if (error.response) {
       const { status, data } = error.response
       switch (status) {
@@ -44,10 +45,10 @@ instance.interceptors.response.use(
           window.location.href = '/login'
           break
         case 403:
-          message.error('没有权限访问')
+          message.error(data?.message?.match(/[\u4e00-\u9fa5]/) ? data.message : '没有权限访问，请联系管理员核对角色和项目空间授权')
           break
         case 404:
-          message.error('请求的资源不存在')
+          message.error(data?.message?.match(/[\u4e00-\u9fa5]/) ? data.message : '请求的资源不存在')
           break
         case 500:
           message.error('服务器错误')

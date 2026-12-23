@@ -102,6 +102,20 @@ var ActionTypes = []string{
 
 // 预定义角色模板
 var RoleTemplates = map[string]PermissionList{
+	"app-publisher": {
+		{Resource: "clusters", Actions: []string{"view"}},
+		{Resource: "namespaces", Actions: []string{"view"}},
+		{Resource: "deployments", Actions: []string{"view", "create", "edit", "execute", "delete"}},
+		{Resource: "replicasets", Actions: []string{"view"}},
+		{Resource: "pods", Actions: []string{"view"}},
+		{Resource: "services", Actions: []string{"view", "create", "edit", "delete"}},
+		{Resource: "ingresses", Actions: []string{"view", "create", "edit", "delete"}},
+		{Resource: "pvcs", Actions: []string{"view", "create"}},
+		{Resource: "secrets", Actions: []string{"view", "create"}},
+		{Resource: "metrics", Actions: []string{"view"}},
+		{Resource: "hpas", Actions: []string{"view", "create", "delete"}},
+		{Resource: "appstore", Actions: []string{"view", "create"}},
+	},
 	"admin": {
 		{Resource: "*", Actions: []string{"*"}},
 	},

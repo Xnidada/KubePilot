@@ -1,147 +1,184 @@
-import { useEffect, useState } from 'react'
-import { Modal, Table, Tag, Button, Space, message, Popconfirm, Typography } from 'antd'
-import { RollbackOutlined, HistoryOutlined } from '@ant-design/icons'
-import type { ColumnsType } from 'antd/es/table'
+import { useCallback, useEffect, useState } from 'react'
+import { Alert, Modal, Table, Tag, Button, Space, Typography } from 'antd'
+import { RollbackOutlined } from '@ant-design/icons'
 import { getDeploymentHistory, rollbackDeployment } from '../api/workload'
+import { inspect } from '../api/apps'
+import { useAuthStore } from '../stores/auth'
+import { errorText } from '../pages/apps/scope'
 
-const { Text } = Typography
-
-interface RevisionInfo {
+interface Revision {
   revision: number
-  replicas: number
-  create_time: string
   images: string
+  create_time: string
+  changes: string[]
 }
-
-interface DeploymentHistoryModalProps {
-  visible: boolean
-  onClose: () => void
-  onSuccess: () => void
+interface HistoryProps {
   clusterId: number
   namespace: string
   name: string
+  onSuccess: () => void
 }
 
-const DeploymentHistoryModal: React.FC<DeploymentHistoryModalProps> = ({
-  visible,
-  onClose,
-  onSuccess,
-  clusterId,
-  namespace,
-  name,
-}) => {
-  const [loading, setLoading] = useState(false)
-  const [revisions, setRevisions] = useState<RevisionInfo[]>([])
-  const [currentRevision, setCurrentRevision] = useState<string>('')
+export function History({ clusterId, namespace, name, onSuccess }: HistoryProps) {
+  const allowed = useAuthStore((s) => s.hasPermission('deployments', 'execute'))
+  const [list, setList] = useState<Revision[]>([])
+  const [current, setCurrent] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [watch, setWatch] = useState<{ generation: number; images: string; revision: number }>()
+  const [notice, setNotice] = useState<{ kind: 'error' | 'success' | 'warning' | 'info'; text: string }>()
+  const load = useCallback(async () => {
+    setBusy(true)
+    try {
+      const { data } = await getDeploymentHistory(clusterId, namespace, name)
+      setList(data.revisions || [])
+      setCurrent(data.current_revision || '')
+    } catch (e) {
+      setNotice({ kind: 'error', text: errorText(e) })
+    } finally {
+      setBusy(false)
+    }
+  }, [clusterId, namespace, name])
+  useEffect(() => {
+    void load()
+  }, [load])
 
   useEffect(() => {
-    if (visible) {
-      fetchHistory()
-    }
-  }, [visible])
-
-  const fetchHistory = async () => {
-    setLoading(true)
-    try {
-      const res = await getDeploymentHistory(clusterId, namespace, name)
-      if (res.code === 0) {
-        setRevisions(res.data.revisions || [])
-        setCurrentRevision(res.data.current_revision || '')
+    if (!watch) return
+    let active = true
+    let timer: number | undefined
+    const started = Date.now()
+    const check = async () => {
+      try {
+        const { data } = await inspect({ cluster: clusterId, ns: namespace }, name)
+        if (!active) return
+        if (data.generation > watch.generation) {
+          setNotice({ kind: 'warning', text: '应用已被再次修改，请核对最新版本。' })
+        } else if (data.status === 'Stopped' || data.status === 'RolloutPaused') {
+          setNotice({ kind: 'warning', text: '模板已更新，应用或发布处于暂停状态，尚未验证实例。' })
+        } else if (
+          data.observed >= watch.generation &&
+          data.status === 'Active' &&
+          data.containers.map((v) => v.image).join(', ') === watch.images
+        ) {
+          const unready = data.services?.some((s) => s.endpoints === 0)
+          setNotice({
+            kind: unready ? 'warning' : 'success',
+            text: `已核实目标版本 #${watch.revision} 的镜像和实例就绪。${unready ? '仍有入口没有就绪实例，请检查网络。' : '请通过实际访问地址确认业务恢复。'}`,
+          })
+        } else if (data.status === 'Failed' || Date.now() - started > 180000) {
+          setNotice({ kind: 'error', text: '未能确认恢复，检查实例事件、镜像和数据卷后再决定是否重试。' })
+        } else {
+          timer = window.setTimeout(check, 3500)
+          return
+        }
+        setWatch(undefined)
+        void load()
+        onSuccess()
+      } catch (e) {
+        if (active) {
+          setNotice({ kind: 'warning', text: '回退请求已提交，未能确认结果。' + errorText(e) })
+          setWatch(undefined)
+        }
       }
-    } catch (error) {
-      console.error('Failed to fetch history:', error)
-      message.error('获取历史记录失败')
-    } finally {
-      setLoading(false)
     }
-  }
-
-  const handleRollback = async (revision: number) => {
-    try {
-      await rollbackDeployment(clusterId, namespace, name, revision)
-      message.success(`回滚到版本 ${revision} 成功`)
-      onSuccess()
-      onClose()
-    } catch (error) {
-      console.error('Rollback failed:', error)
-      message.error('回滚失败')
+    void check()
+    return () => {
+      active = false
+      window.clearTimeout(timer)
     }
-  }
+  }, [watch, clusterId, namespace, name, load, onSuccess])
 
-  const columns: ColumnsType<RevisionInfo> = [
-    {
-      title: '版本',
-      dataIndex: 'revision',
-      key: 'revision',
-      render: (revision) => (
-        <Space>
-          <Text strong>{revision}</Text>
-          {String(revision) === currentRevision && <Tag color="blue">当前</Tag>}
-        </Space>
+  const confirm = (v: Revision) =>
+    Modal.confirm({
+      title: `回退到版本 #${v.revision} 的应用模板？`,
+      content: (
+        <div>
+          <p>
+            集群 {clusterId} / {namespace} / {name}
+          </p>
+          <p>
+            当前版本 #{current} → #{v.revision}
+          </p>
+          <p>目标镜像 {v.images}</p>
+          <p>{v.changes?.join('、') || '模板相同或仅元数据变化'}</p>
+          <div className="kp-danger">
+            回退会重建实例。网络入口、外部配置内容、数据卷与数据库不会回退。请先确认旧版本兼容当前数据。
+          </div>
+        </div>
       ),
-    },
-    {
-      title: '副本数',
-      dataIndex: 'replicas',
-      key: 'replicas',
-    },
-    {
-      title: '镜像',
-      dataIndex: 'images',
-      key: 'images',
-      ellipsis: true,
-    },
-    {
-      title: '创建时间',
-      dataIndex: 'create_time',
-      key: 'create_time',
-    },
-    {
-      title: '操作',
-      key: 'action',
-      width: 100,
-      render: (_, record) => (
-        String(record.revision) !== currentRevision ? (
-          <Popconfirm
-            title={`确定要回滚到版本 ${record.revision} 吗？`}
-            onConfirm={() => handleRollback(record.revision)}
-            okText="确定"
-            cancelText="取消"
-          >
-            <Button type="link" icon={<RollbackOutlined />}>
-              回滚
-            </Button>
-          </Popconfirm>
-        ) : (
-          <Text type="secondary">当前版本</Text>
-        )
-      ),
-    },
-  ]
-
+      okText: '确认回退',
+      cancelText: '取消',
+      onOk: async () => {
+        const res = await rollbackDeployment(clusterId, namespace, name, v.revision, current)
+        setNotice({ kind: 'info', text: '回退请求已提交，正在核实新实例和镜像。关闭后可在应用详情继续查看。' })
+        setWatch({ generation: res.data.generation, images: v.images, revision: v.revision })
+      },
+    })
   return (
-    <Modal
-      title={
-        <Space>
-          <HistoryOutlined />
-          <span>修订历史 - {name}</span>
-        </Space>
-      }
-      open={visible}
-      onCancel={onClose}
-      footer={null}
-      width={800}
-    >
-      <Table
-        columns={columns}
-        dataSource={revisions}
-        rowKey="revision"
-        loading={loading}
-        pagination={false}
+    <>
+      <Alert type="info" showIcon message="历史来自集群保留的版本。回退会生成新的版本号，不恢复外部数据。" />
+      {notice && <Alert type={notice.kind} showIcon message={notice.text} />}
+      <Table<Revision>
         size="small"
+        loading={busy}
+        rowKey="revision"
+        dataSource={list}
+        pagination={{ pageSize: 8, hideOnSinglePage: true }}
+        columns={[
+          {
+            title: '版本',
+            render: (_, r) => (
+              <Space>
+                #{r.revision}
+                {String(r.revision) === current && <Tag color="blue">当前</Tag>}
+              </Space>
+            ),
+          },
+          {
+            title: '镜像',
+            dataIndex: 'images',
+            render: (v) => <Typography.Text style={{ overflowWrap: 'anywhere' }}>{v}</Typography.Text>,
+          },
+          {
+            title: '与当前版的主要差异',
+            render: (_, r) => (String(r.revision) === current ? '—' : r.changes?.join('、') || '容器配置相同'),
+          },
+          { title: '创建时间', dataIndex: 'create_time' },
+          {
+            title: '操作',
+            render: (_, r) =>
+              String(r.revision) !== current &&
+              allowed && (
+                <Button
+                  size="small"
+                  icon={<RollbackOutlined />}
+                  disabled={!!watch || !current || !r.revision}
+                  onClick={() => confirm(r)}
+                >
+                  回退
+                </Button>
+              ),
+          },
+        ]}
       />
-    </Modal>
+    </>
   )
 }
 
-export default DeploymentHistoryModal
+export default function DeploymentHistoryModal({
+  visible,
+  onClose,
+  ...props
+}: HistoryProps & { visible: boolean; onClose: () => void }) {
+  return (
+    <Modal
+      title={`发布历史 · ${props.namespace} / ${props.name}`}
+      width={900}
+      open={visible}
+      onCancel={onClose}
+      footer={null}
+    >
+      {visible && <History key={`${props.clusterId}/${props.namespace}/${props.name}`} {...props} />}
+    </Modal>
+  )
+}

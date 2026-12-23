@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useRef, useEffect, useState, useCallback } from 'react'
 import { Card, Table, Tag, Button, Space, Typography, Select, Input, Tooltip, Modal, Form, message } from 'antd'
 import {
   PlusOutlined,
@@ -8,8 +8,9 @@ import {
   SearchOutlined,
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { getServices, createService, deleteService, Service, getNamespaceNames } from '../../api/workload'
-import { getClusterList, Cluster } from '../../api/cluster'
+import { getServices, createService, deleteService, Service } from '../../api/workload'
+import { useWorkloadScope } from '../../hooks/useWorkloadScope'
+import { clusterName } from '../apps/scope'
 import EditServiceModal from '../../components/EditServiceModal'
 import StatusTag from '../../components/StatusTag'
 import { usePolling, hasTerminatingResource } from '../../hooks/usePolling'
@@ -19,10 +20,9 @@ const { Title } = Typography
 const WorkloadServices: React.FC = () => {
   const [services, setServices] = useState<Service[]>([])
   const [loading, setLoading] = useState(false)
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [namespaces, setNamespaces] = useState<string[]>([])
-  const [selectedNamespace, setSelectedNamespace] = useState<string>('')
+  const { clusters, selectedCluster, selectedNamespace, namespaces, setSelectedCluster, setSelectedNamespace, label } = useWorkloadScope()
+  const sequence = useRef(0)
+
   const [searchText, setSearchText] = useState('')
   const [createModalVisible, setCreateModalVisible] = useState(false)
   const [editModalVisible, setEditModalVisible] = useState(false)
@@ -31,46 +31,23 @@ const WorkloadServices: React.FC = () => {
   const [createForm] = Form.useForm()
 
   useEffect(() => {
-    fetchClusters()
-  }, [])
+    sequence.current++
+    setServices([])
 
-  useEffect(() => {
-    if (selectedCluster) {
-      fetchNamespaces()
-      fetchServices()
-    }
+    if (selectedCluster) void fetchServices()
   }, [selectedCluster, selectedNamespace])
 
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data && res.data.length > 0) {
-        setSelectedCluster(res.data[0].id)
-      }
-    } catch (error) {
-      console.error('Failed to fetch clusters:', error)
-    }
-  }
-
-  const fetchNamespaces = async () => {
-    try {
-      const res = await getNamespaceNames(selectedCluster)
-      setNamespaces(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch namespaces:', error)
-    }
-  }
-
   const fetchServices = useCallback(async () => {
+    if (!selectedCluster) return
+    const request = ++sequence.current
     setLoading(true)
     try {
       const res = await getServices(selectedCluster, selectedNamespace || undefined)
-      setServices(res.data || [])
+      if (sequence.current === request) setServices(res.data || [])
     } catch (error) {
       console.error('Failed to fetch services:', error)
     } finally {
-      setLoading(false)
+      if (sequence.current === request) setLoading(false)
     }
   }, [selectedCluster, selectedNamespace])
 
@@ -80,7 +57,7 @@ const WorkloadServices: React.FC = () => {
   const handleDelete = (record: Service) => {
     Modal.confirm({
       title: '确认删除',
-      content: `确定要删除 Service "${record.name}" 吗？`,
+      content: `${label} / ${record.namespace} / ${record.name}。删除后依赖此入口的客户端可能无法访问，应用实例不会停止。`,
       onOk: async () => {
         try {
           await deleteService(selectedCluster, record.namespace, record.name)
@@ -211,14 +188,14 @@ const WorkloadServices: React.FC = () => {
         <Title level={4}>Service</Title>
         <Space>
           <Select
-            value={selectedCluster}
+            value={selectedCluster || undefined}
             onChange={setSelectedCluster}
             style={{ width: 200 }}
             placeholder="选择集群"
-            options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
+            options={clusters.map(c => ({ label: clusterName(c), value: c.id }))}
           />
           <Select
-            value={selectedNamespace}
+            value={selectedNamespace || undefined}
             onChange={setSelectedNamespace}
             style={{ width: 150 }}
             placeholder="所有命名空间"

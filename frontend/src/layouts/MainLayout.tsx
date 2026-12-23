@@ -1,8 +1,14 @@
 import { Suspense, useEffect, useMemo, useState, useCallback } from 'react'
 import { Outlet, useNavigate, useLocation } from 'react-router-dom'
-import { Layout, Menu, Avatar, Dropdown, Space, Button, theme, Tooltip, Badge } from 'antd'
+import { Layout, Menu, Avatar, Dropdown, Space, Button, theme, Tooltip, Badge, Segmented } from 'antd'
 import {
   DashboardOutlined,
+  AppstoreOutlined,
+  RocketOutlined,
+  ShoppingOutlined,
+  GlobalOutlined,
+  CloudOutlined,
+  HistoryOutlined,
   ClusterOutlined,
   CloudServerOutlined,
   LineChartOutlined,
@@ -22,6 +28,7 @@ import {
 import type { MenuProps } from 'antd'
 import { useAuthStore } from '../stores/auth'
 import { listModules } from '../api/modules'
+import { useMode, useExpert } from '../stores/mode'
 import { useInterval } from '../hooks/useInterval'
 
 const { Header, Sider, Content } = Layout
@@ -45,7 +52,22 @@ const menuModuleMap: Record<string, string> = {
   '/appstore': 'appstore',
 }
 
+const appMenu: MenuProps['items'] = [
+  { key: '/apps', label: '我的应用', icon: <AppstoreOutlined /> },
+  { key: '/apps/new', label: '部署应用', icon: <RocketOutlined /> },
+  { key: '/appstore', label: '应用商店', icon: <ShoppingOutlined /> },
+  { key: '/apps/domains', label: '域名管理', icon: <GlobalOutlined /> },
+  { key: '/apps/registry', label: '镜像仓库', icon: <CloudOutlined /> },
+  { key: '/apps/releases', label: '发布记录', icon: <HistoryOutlined /> },
+]
+const simpleMenu: MenuProps['items'] = [
+  ...appMenu,
+  {type:'divider'},
+  { key:'/aiops/agent', label:'AI 助手', icon:<RobotOutlined /> },
+  { key:'/system/backup', label:'备份与恢复', icon:<DatabaseOutlined /> },
+]
 const menuItems: MenuProps['items'] = [
+  { key:'/apps-center', label:'应用中心', icon:<AppstoreOutlined />, children:appMenu },
   {
     key: '/dashboard',
     icon: <DashboardOutlined />,
@@ -323,6 +345,12 @@ const menuItems: MenuProps['items'] = [
 ]
 
 const menuPermissionMap: Record<string, { resource: string; action: string }> = {
+  '/apps': {resource:'deployments', action:'view'},
+  '/apps/new': {resource:'deployments', action:'create'},
+  '/appstore': {resource:'appstore', action:'view'},
+  '/apps/domains': {resource:'ingresses', action:'view'},
+  '/apps/registry': {resource:'secrets', action:'view'},
+  '/apps/releases': {resource:'deployments', action:'view'},
   '/workloads/gateway-api': { resource: 'custom_resources', action: 'view' },
   '/system/users': { resource: 'users', action: 'view' },
   '/system/user-groups': { resource: 'user_groups', action: 'view' },
@@ -344,7 +372,9 @@ const menuPermissionMap: Record<string, { resource: string; action: string }> = 
 }
 
 const MainLayout: React.FC = () => {
-  const [collapsed, setCollapsed] = useState(false)
+  const [collapsed, setCollapsed] = useState(() => window.innerWidth < 760)
+  const expert = useExpert()
+  const toggle = useMode(s => s.toggle)
   const [enabledModules, setEnabledModules] = useState<Set<string> | null>(null)
   const [unhealthyCount, setUnhealthyCount] = useState(0)
   const [warnedCount, setWarnedCount] = useState(0)
@@ -413,10 +443,20 @@ const MainLayout: React.FC = () => {
         })
         .filter(Boolean) as MenuProps['items']
     }
-    return filterItems(menuItems)
-  }, [hasPermission, user, enabledModules, unhealthyCount, warnedCount])
+    return filterItems(expert ? menuItems : simpleMenu)
+  }, [expert, hasPermission, user, enabledModules, unhealthyCount, warnedCount])
 
   const handleMenuClick: MenuProps['onClick'] = ({ key }) => {
+    if (key.startsWith('/apps') || key === '/appstore') {
+      const params = new URLSearchParams(location.search)
+      const saved = new URLSearchParams(sessionStorage.getItem('kp-target-' + user?.id) || '')
+      const selected = params.has('cluster') ? params : saved
+      const cluster = selected.get('cluster')
+      if (cluster) {
+        navigate(key + '?' + new URLSearchParams({cluster, ns: selected.get('ns') || ''}))
+        return
+      }
+    }
     navigate(key)
   }
 
@@ -445,6 +485,7 @@ const MainLayout: React.FC = () => {
 
   const getSelectedKeys = () => {
     const path = location.pathname
+    if (path.startsWith('/apps/detail/')) return ['/apps']
     if (path.startsWith('/workloads/')) {
       return [path]
     }
@@ -457,6 +498,8 @@ const MainLayout: React.FC = () => {
 
     // 根据路径判断应该展开哪个菜单组
     const menuGroupMap: { [key: string]: string[] } = {
+      '/apps': ['/apps-center'],
+      '/appstore': ['/apps-center'],
       '/workloads/deployments': ['/workloads'],
       '/workloads/statefulsets': ['/workloads'],
       '/workloads/daemonsets': ['/workloads'],
@@ -498,7 +541,7 @@ const MainLayout: React.FC = () => {
   }
 
   return (
-    <Layout style={{ minHeight: '100vh' }}>
+    <Layout className="kp-layout" style={{ minHeight: '100vh' }}>
       <Sider
         trigger={null}
         collapsible
@@ -528,6 +571,7 @@ const MainLayout: React.FC = () => {
           {collapsed ? 'KP' : 'KubePilot'}
         </div>
         <Menu
+          key={expert ? 'expert' : 'simple'}
           theme="dark"
           mode="inline"
           selectedKeys={getSelectedKeys()}
@@ -537,7 +581,7 @@ const MainLayout: React.FC = () => {
         />
       </Sider>
       <Layout style={{ marginLeft: collapsed ? 80 : 200, transition: 'all 0.2s' }}>
-        <Header
+        <Header className="kp-header"
           style={{
             padding: '0 24px',
             background: colorBgContainer,
@@ -557,11 +601,18 @@ const MainLayout: React.FC = () => {
             style={{ fontSize: 16, width: 48, height: 48 }}
           />
           <Space size="middle">
+            {hasPermission('deployments') && <Segmented value={expert ? 'expert' : 'simple'}
+              options={[{label:'简洁模式',value:'simple'}, {label:'专业模式',value:'expert'}]}
+              onChange={mode => {
+                toggle(mode === 'expert')
+                if (mode === 'simple' && !location.pathname.startsWith('/apps')) navigate('/apps')
+                if (mode === 'expert' && location.pathname === '/apps') navigate('/dashboard')
+              }} />}
             <Tooltip title="GitHub">
               <Button
                 type="text"
                 icon={<GithubOutlined />}
-                href="https://github.com/Xnidada/KubePilot"
+                className="kp-github" href="https://github.com/Xnidada/KubePilot"
                 target="_blank"
                 style={{ fontSize: 18 }}
               />
@@ -569,7 +620,7 @@ const MainLayout: React.FC = () => {
             <Dropdown menu={{ items: userMenu }} placement="bottomRight">
               <Space style={{ cursor: 'pointer' }}>
                 <Avatar icon={<UserOutlined />} />
-                <span>{user?.real_name || user?.username || 'Admin'}</span>
+                <span className="kp-username">{user?.real_name || user?.username || 'Admin'}</span>
               </Space>
             </Dropdown>
           </Space>
@@ -584,7 +635,7 @@ const MainLayout: React.FC = () => {
           }}
         >
           <Suspense fallback={<div role="status">正在加载页面…</div>}>
-            <Outlet />
+            <Outlet context={{ enabledModules }} />
           </Suspense>
         </Content>
       </Layout>

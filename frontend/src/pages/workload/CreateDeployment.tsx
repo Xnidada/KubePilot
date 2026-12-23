@@ -1,7 +1,8 @@
+import DeploymentContainerFields from '../../components/DeploymentContainerFields'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
-  Card,
+  Card, Modal,
   Form,
   Input,
   Select,
@@ -22,9 +23,9 @@ import {
   SaveOutlined,
   ArrowLeftOutlined,
 } from '@ant-design/icons'
-import { createEnterpriseDeployment, getNamespaceNames, EnterpriseDeploymentRequest } from '../../api/workload'
-import { getClusterList, Cluster } from '../../api/cluster'
-import { getStorageClasses, StorageClass } from '../../api/storage'
+import { createEnterpriseDeployment, EnterpriseDeploymentRequest } from '../../api/workload'
+import { useWorkloadScope } from '../../hooks/useWorkloadScope'
+import { appPath, clusterName } from '../apps/scope'
 
 const { Title, Text } = Typography
 const { TextArea } = Input
@@ -33,53 +34,24 @@ const CreateDeployment: React.FC = () => {
   const navigate = useNavigate()
   const [form] = Form.useForm()
   const [loading, setLoading] = useState(false)
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [namespaces, setNamespaces] = useState<string[]>([])
-  const [, setStorageClasses] = useState<StorageClass[]>([])
-
-  useEffect(() => {
-    fetchClusters()
-  }, [])
-
-  useEffect(() => {
-    if (selectedCluster) {
-      fetchNamespaces()
-      fetchStorageClasses()
-    }
-  }, [selectedCluster])
-
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data && res.data.length > 0) {
-        setSelectedCluster(res.data[0].id)
-      }
-    } catch (error) {
-      console.error('Failed to fetch clusters:', error)
-    }
-  }
-
-  const fetchNamespaces = async () => {
-    try {
-      const res = await getNamespaceNames(selectedCluster)
-      setNamespaces(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch namespaces:', error)
-    }
-  }
-
-  const fetchStorageClasses = async () => {
-    try {
-      const res = await getStorageClasses(selectedCluster)
-      setStorageClasses(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch storage classes:', error)
-    }
-  }
+  const {clusters,selectedCluster,selectedNamespace,namespaces,setSelectedCluster,query,label}=useWorkloadScope()
+  const navigateBack=()=>navigate('/workloads/deployments?'+query)
+  useEffect(()=>{
+    form.setFieldValue('cluster',selectedCluster||undefined)
+    form.setFieldValue('namespace',namespaces.includes(selectedNamespace)?selectedNamespace:undefined)
+  },[form,selectedCluster,selectedNamespace,namespaces])
 
   const handleSubmit = async (values: any) => {
+    if(!selectedCluster||selectedCluster!==values.cluster||!namespaces.includes(values.namespace)){
+      message.warning('请核对当前集群和命名空间');return
+    }
+    if(values.volumes?.some((v:any)=>!values.containers?.some((ct:any)=>ct.volume_mounts?.some((m:any)=>m.name===v.name)))){
+      message.warning('存在未挂载的卷，请到容器配置添加挂载路径');return
+    }
+    Modal.confirm({title:'确认创建应用？',content:label+' / '+values.namespace+' / '+values.name+'，共 '+values.replicas+' 个实例。',
+      okText:'确认创建',cancelText:'返回检查',onOk:()=>submit(values)})
+  }
+  const submit=async(values:any)=>{
     setLoading(true)
     try {
       const request: EnterpriseDeploymentRequest = {
@@ -114,11 +86,12 @@ const CreateDeployment: React.FC = () => {
           volume_mounts: (c.volume_mounts || []).map((m: any) => ({
             name: m.name,
             mount_path: m.mount_path,
+            sub_path: m.sub_path,
             read_only: m.read_only,
           })),
           liveness_probe: c.liveness_probe_enabled ? {
             probe_type: c.liveness_probe_type || 'http',
-            http_get: c.liveness_probe_type === 'http' ? {
+            http_get: (!c.liveness_probe_type || c.liveness_probe_type === 'http') ? {
               path: c.liveness_http_path || '/',
               port: c.liveness_http_port || 8080,
             } : undefined,
@@ -130,7 +103,7 @@ const CreateDeployment: React.FC = () => {
           } : undefined,
           readiness_probe: c.readiness_probe_enabled ? {
             probe_type: c.readiness_probe_type || 'http',
-            http_get: c.readiness_probe_type === 'http' ? {
+            http_get: (!c.readiness_probe_type || c.readiness_probe_type === 'http') ? {
               path: c.readiness_http_path || '/',
               port: c.readiness_http_port || 8080,
             } : undefined,
@@ -182,9 +155,13 @@ const CreateDeployment: React.FC = () => {
         },
       }
 
-      await createEnterpriseDeployment(selectedCluster, request)
-      message.success('Deployment 创建成功')
-      navigate('/workloads/deployments')
+      const res=await createEnterpriseDeployment(selectedCluster, request)
+      if(res.data?.partial){
+        Modal.warning({title:'仅部分创建成功',content:res.message,okText:'检查访问入口',onOk:()=>navigate(appPath({cluster:selectedCluster,ns:values.namespace},values.name,'network'))})
+      }else{
+        message.info('已提交，正在检查启动与访问状态')
+        navigate(appPath({cluster:selectedCluster,ns:values.namespace},values.name))
+      }
     } catch (error) {
       console.error('Create failed:', error)
       message.error('创建失败')
@@ -214,13 +191,13 @@ const CreateDeployment: React.FC = () => {
           <Row gutter={24}>
             <Col span={12}>
               <Form.Item
-                name="cluster"
+                name="cluster" rules={[{required:true,message:"请选择集群"}]}
                 label="集群"
               >
                 <Select
-                  value={selectedCluster}
+                  placeholder="请选择集群"
                   onChange={setSelectedCluster}
-                  options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
+                  options={clusters.map(c => ({ label: clusterName(c), value: c.id }))}
                 />
               </Form.Item>
             </Col>
@@ -448,29 +425,7 @@ const CreateDeployment: React.FC = () => {
                     )}
                   </Form.List>
 
-                  <Divider orientation="left" plain>健康检查</Divider>
-                  <Row gutter={24}>
-                    <Col span={8}>
-                      <Form.Item
-                        {...restField}
-                        name={[name, 'liveness_probe_enabled']}
-                        label="存活探针"
-                        valuePropName="checked"
-                      >
-                        <Switch />
-                      </Form.Item>
-                    </Col>
-                    <Col span={8}>
-                      <Form.Item
-                        {...restField}
-                        name={[name, 'readiness_probe_enabled']}
-                        label="就绪探针"
-                        valuePropName="checked"
-                      >
-                        <Switch />
-                      </Form.Item>
-                    </Col>
-                  </Row>
+                  <DeploymentContainerFields index={name}/>
                 </Card>
               ))}
               <Button type="dashed" onClick={() => add()} block icon={<PlusOutlined />}>
@@ -521,8 +476,8 @@ const CreateDeployment: React.FC = () => {
                         >
                           <Select
                             options={[
-                              { label: 'EmptyDir', value: 'emptydir' },
-                              { label: 'HostPath', value: 'hostpath' },
+                              { label: 'EmptyDir（实例删除后丢失）', value: 'emptydir' },
+                              { label: 'HostPath（依赖节点）', value: 'hostpath' },
                               { label: 'PVC', value: 'pvc' },
                               { label: 'ConfigMap', value: 'configmap' },
                               { label: 'Secret', value: 'secret' },
@@ -559,7 +514,7 @@ const CreateDeployment: React.FC = () => {
                                   label="PVC名称"
                                   rules={[{ required: true }]}
                                 >
-                                  <Input placeholder="PVC名称" />
+                                  <Input placeholder="已创建的数据卷名称，重建后保留数据" />
                                 </Form.Item>
                               )
                             }
@@ -613,7 +568,7 @@ const CreateDeployment: React.FC = () => {
           </Form.List>
 
           <Divider orientation="left">容器挂载</Divider>
-          <Form.Item name="container_volume_mounts" help="在容器配置中设置挂载路径">
+          <Form.Item>
             <Text type="secondary">请在"容器配置"标签页中为每个容器配置挂载路径</Text>
           </Form.Item>
         </>
@@ -833,13 +788,13 @@ const CreateDeployment: React.FC = () => {
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
         <Space>
-          <Button icon={<ArrowLeftOutlined />} onClick={() => navigate('/workloads/deployments')}>
+          <Button icon={<ArrowLeftOutlined />} onClick={navigateBack}>
             返回
           </Button>
           <Title level={4} style={{ margin: 0 }}>创建 Deployment</Title>
         </Space>
         <Space>
-          <Button onClick={() => navigate('/workloads/deployments')}>取消</Button>
+          <Button onClick={navigateBack}>取消</Button>
           <Button
             type="primary"
             icon={<SaveOutlined />}
@@ -864,7 +819,7 @@ const CreateDeployment: React.FC = () => {
             dns_policy: 'ClusterFirst',
           }}
         >
-          <Tabs items={items} />
+          <Tabs items={items.map(item => ({...item, forceRender: true}))} />
         </Form>
       </Card>
     </div>

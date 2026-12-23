@@ -2,6 +2,7 @@ package router
 
 import (
 	"github.com/kubepilot/kubepilot/internal/authz"
+	"github.com/kubepilot/kubepilot/internal/handler/appcenter"
 	"github.com/kubepilot/kubepilot/internal/service/access"
 	"gorm.io/gorm"
 )
@@ -25,6 +26,7 @@ func SetupAuthorizer(db *gorm.DB, extra ...func(*authz.Registry) error) (*authz.
 }
 
 func registerAPIPolicies(registry *authz.Registry) {
+	appcenter.RegisterPolicies(registry)
 	registry.MustRegister("GET", "/api/v1/profile", authz.Policy{AuthenticatedOnly: true})
 	registry.MustRegister("PUT", "/api/v1/profile/password", authz.Policy{AuthenticatedOnly: true})
 	registry.MustRegister("GET", "/api/v1/2fa/status", authz.Policy{AuthenticatedOnly: true})

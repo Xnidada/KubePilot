@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"github.com/kubepilot/kubepilot/internal/authz"
 	"github.com/kubepilot/kubepilot/internal/k8s"
 	"github.com/kubepilot/kubepilot/internal/pkg/response"
 	appsv1 "k8s.io/api/apps/v1"
@@ -24,9 +25,9 @@ type CreateDeploymentRequest struct {
 	Annotations map[string]string `json:"annotations"`
 
 	// 副本配置
-	Replicas    int32 `json:"replicas"`
-	MaxSurge    *int  `json:"max_surge"`
-	MaxUnavail  *int  `json:"max_unavailable"`
+	Replicas   int32 `json:"replicas"`
+	MaxSurge   *int  `json:"max_surge"`
+	MaxUnavail *int  `json:"max_unavailable"`
 
 	// 容器配置
 	Containers []ContainerConfig `json:"containers" binding:"required,min=1"`
@@ -49,12 +50,12 @@ type CreateDeploymentRequest struct {
 
 // ContainerConfig 容器配置
 type ContainerConfig struct {
-	Name            string            `json:"name" binding:"required"`
-	Image           string            `json:"image" binding:"required"`
-	ImagePullPolicy string            `json:"image_pull_policy"`
-	Command         []string          `json:"command"`
-	Args            []string          `json:"args"`
-	WorkingDir      string            `json:"working_dir"`
+	Name            string   `json:"name" binding:"required"`
+	Image           string   `json:"image" binding:"required"`
+	ImagePullPolicy string   `json:"image_pull_policy"`
+	Command         []string `json:"command"`
+	Args            []string `json:"args"`
+	WorkingDir      string   `json:"working_dir"`
 
 	// 资源配额
 	Resources *ResourceConfig `json:"resources"`
@@ -99,8 +100,8 @@ type ContainerPort struct {
 
 // EnvVar 环境变量
 type EnvVar struct {
-	Name      string `json:"name" binding:"required"`
-	Value     string `json:"value"`
+	Name      string        `json:"name" binding:"required"`
+	Value     string        `json:"value"`
 	ValueFrom *EnvVarSource `json:"value_from"`
 }
 
@@ -116,14 +117,14 @@ type EnvVarSource struct {
 
 // VolumeConfig 存储卷配置
 type VolumeConfig struct {
-	Name       string          `json:"name" binding:"required"`
-	Type       string          `json:"type" binding:"required"` // emptydir, hostpath, nfs, configmap, secret, pvc
-	EmptyDir   *EmptyDirConfig `json:"empty_dir"`
-	HostPath   *HostPathConfig `json:"host_path"`
-	NFS        *NFSConfig      `json:"nfs"`
-	ConfigMap  string          `json:"configmap"`
-	Secret     string          `json:"secret"`
-	PVCName    string          `json:"pvc_name"`
+	Name      string          `json:"name" binding:"required"`
+	Type      string          `json:"type" binding:"required"` // emptydir, hostpath, nfs, configmap, secret, pvc
+	EmptyDir  *EmptyDirConfig `json:"empty_dir"`
+	HostPath  *HostPathConfig `json:"host_path"`
+	NFS       *NFSConfig      `json:"nfs"`
+	ConfigMap string          `json:"configmap"`
+	Secret    string          `json:"secret"`
+	PVCName   string          `json:"pvc_name"`
 }
 
 // EmptyDirConfig EmptyDir配置
@@ -168,9 +169,9 @@ type ProbeConfig struct {
 
 // HTTPGetProbe HTTP探针
 type HTTPGetProbe struct {
-	Path   string            `json:"path"`
-	Port   int32             `json:"port"`
-	Scheme string            `json:"scheme"`
+	Path    string            `json:"path"`
+	Port    int32             `json:"port"`
+	Scheme  string            `json:"scheme"`
 	Headers map[string]string `json:"headers"`
 }
 
@@ -192,19 +193,19 @@ type LifecycleConfig struct {
 
 // LifecycleHandler 生命周期处理器
 type LifecycleHandler struct {
-	Type    string   `json:"type"` // exec, http
-	Command []string `json:"command"`
+	Type    string        `json:"type"` // exec, http
+	Command []string      `json:"command"`
 	HTTPGet *HTTPGetProbe `json:"http_get"`
 }
 
 // ContainerSecurityContext 容器安全上下文
 type ContainerSecurityContext struct {
-	Privileged             *bool `json:"privileged"`
-	ReadOnlyRootFilesystem *bool `json:"read_only_root_filesystem"`
-	RunAsUser              *int64 `json:"run_as_user"`
-	RunAsGroup             *int64 `json:"run_as_group"`
-	RunAsNonRoot           *bool `json:"run_as_non_root"`
-	AllowPrivilegeEscalation *bool `json:"allow_privilege_escalation"`
+	Privileged               *bool  `json:"privileged"`
+	ReadOnlyRootFilesystem   *bool  `json:"read_only_root_filesystem"`
+	RunAsUser                *int64 `json:"run_as_user"`
+	RunAsGroup               *int64 `json:"run_as_group"`
+	RunAsNonRoot             *bool  `json:"run_as_non_root"`
+	AllowPrivilegeEscalation *bool  `json:"allow_privilege_escalation"`
 }
 
 // SchedulingConfig 调度配置
@@ -230,18 +231,18 @@ type SchedulingConfig struct {
 
 // NodeAffinityTerm 节点亲和性条件
 type NodeAffinityTerm struct {
-	Weight     int32              `json:"weight"`
-	Key        string             `json:"key" binding:"required"`
-	Operator   string             `json:"operator" binding:"required"` // In, NotIn, Exists, DoesNotExist, Gt, Lt
-	Values     []string           `json:"values"`
+	Weight   int32    `json:"weight"`
+	Key      string   `json:"key" binding:"required"`
+	Operator string   `json:"operator" binding:"required"` // In, NotIn, Exists, DoesNotExist, Gt, Lt
+	Values   []string `json:"values"`
 }
 
 // PodAffinityTerm Pod亲和性条件
 type PodAffinityTerm struct {
-	Weight          int32             `json:"weight"`
-	TopologyKey     string            `json:"topology_key" binding:"required"`
-	LabelSelector   map[string]string `json:"label_selector"`
-	Namespaces      []string          `json:"namespaces"`
+	Weight        int32             `json:"weight"`
+	TopologyKey   string            `json:"topology_key" binding:"required"`
+	LabelSelector map[string]string `json:"label_selector"`
+	Namespaces    []string          `json:"namespaces"`
 }
 
 // Toleration 污点容忍
@@ -354,6 +355,18 @@ func (h *Handler) CreateEnterpriseDeployment(c *gin.Context) {
 		return
 	}
 
+	if !authz.EnsureScope(c, "deployments", "create", uint(clusterID), req.Namespace) {
+		return
+	}
+	if req.Network != nil && req.Network.CreateService {
+		if !authz.EnsureScope(c, "services", "create", uint(clusterID), req.Namespace) {
+			return
+		}
+		if req.Network.ServiceConfig == nil || len(req.Network.ServiceConfig.Ports) == 0 {
+			response.BadRequest(c, "请至少配置一个服务端口映射")
+			return
+		}
+	}
 	// 设置默认值
 	if req.Replicas == 0 {
 		req.Replicas = 1
@@ -496,7 +509,7 @@ func (h *Handler) CreateEnterpriseDeployment(c *gin.Context) {
 		_, err := client.Clientset.CoreV1().Services(req.Namespace).Create(ctx, service, metav1.CreateOptions{})
 		if err != nil {
 			// Service创建失败不影响Deployment
-			response.SuccessWithMessage(c, "deployment created, but service creation failed: "+err.Error(), result)
+			response.SuccessWithMessage(c, "应用已创建，但网络入口创建失败。请检查同名服务和端口，无需重新创建应用。", gin.H{"partial": true, "name": result.Name})
 			return
 		}
 	}

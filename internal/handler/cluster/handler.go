@@ -98,36 +98,28 @@ func (h *Handler) List(c *gin.Context) {
 		size = 10
 	}
 
-	result, total, err := h.service.List(page, size)
-	if err != nil {
-		response.InternalError(c, err.Error())
+	roleID, _ := c.Get("role_id")
+	userID, ok := c.Get("user_id")
+	id, valid := userID.(uint)
+	var role model.Role
+	if !ok || !valid || id == 0 || roleID == nil || model.DB.First(&role, roleID).Error != nil {
+		response.Forbidden(c, "无法核验集群访问权限")
 		return
 	}
-
-	roleID, _ := c.Get("role_id")
-	userID, _ := c.Get("user_id")
-	var role model.Role
-	if err := model.DB.First(&role, roleID).Error; err == nil && !(role.IsSystem || role.Name == "admin") {
-		accessSvc := access.NewService(model.DB)
-		allowed, err := accessSvc.ClusterIDs(c.Request.Context(), userID.(uint), access.PermissionRead)
+	var ids []uint
+	if !role.IsSystem && role.Name != "admin" {
+		allowed, err := access.NewService(model.DB).ClusterIDs(c.Request.Context(), id, access.PermissionRead)
 		if err != nil {
-			response.InternalError(c, "failed to resolve cluster access")
+			response.InternalError(c, "无法获取已授权的集群")
 			return
 		}
-		allowedSet := make(map[uint]struct{}, len(allowed))
-		for _, id := range allowed {
-			allowedSet[id] = struct{}{}
-		}
-		filtered := make([]cluster.ClusterResponse, 0, len(result))
-		for _, item := range result {
-			if _, ok := allowedSet[item.ID]; ok {
-				filtered = append(filtered, item)
-			}
-		}
-		result = filtered
-		total = int64(len(filtered))
+		ids = append([]uint{}, allowed...)
 	}
-
+	result, total, err := h.service.ListAllowed(page, size, ids)
+	if err != nil {
+		response.InternalError(c, "读取集群失败")
+		return
+	}
 	response.PageSuccess(c, result, total, page, size)
 }
 

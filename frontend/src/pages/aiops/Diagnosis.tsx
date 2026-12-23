@@ -1,3 +1,5 @@
+import { useLocation } from 'react-router-dom'
+import { allClusters } from '../apps/scope'
 import { useState, useEffect } from 'react'
 import {
   Card,
@@ -29,7 +31,7 @@ import {
   InfoCircleOutlined,
 } from '@ant-design/icons'
 import { diagnoseResource, DiagnosisResponse, analyzeLogs, AnalyzeLogsResponse } from '../../api/aiops'
-import { getClusterList, Cluster } from '../../api/cluster'
+import { Cluster } from '../../api/cluster'
 import { getNamespaceNames, getPods, getDeployments, getServices, getNodes } from '../../api/workload'
 import MarkdownRenderer from '../../components/MarkdownRenderer'
 import { AIReadOnlyBanner } from '../../components/AIReadOnlyBanner'
@@ -57,7 +59,9 @@ const AIDiagnosis: React.FC = () => {
   const [form] = Form.useForm()
   const [logForm] = Form.useForm()
   const [loading, setLoading] = useState(false)
-  const [mode, setMode] = useState<string>('problem')
+  const location = useLocation()
+  const requested = location.state as {type?: string; name?: string; container?:string; mode?:string}|null
+  const [mode, setMode] = useState<string>(requested?.mode==='logs'?'logs':'problem')
   const [result, setResult] = useState<DiagnosisResponse | null>(null)
   const [logResult, setLogResult] = useState<AnalyzeLogsResponse | null>(null)
   const [clusters, setClusters] = useState<Cluster[]>([])
@@ -73,8 +77,19 @@ const AIDiagnosis: React.FC = () => {
 
   const fetchClusters = async () => {
     try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
+      const list=await allClusters()
+      setClusters(list)
+      const params=new URLSearchParams(location.search)
+      const clusterId=Number(params.get('cluster'))
+      const namespace=params.get('ns')||''
+      if(requested?.name&&namespace&&list.some(v=>v.id===clusterId)){
+        const type=requested.type||'pod'
+        setSelectedCluster(clusterId);setSelectedNamespace(namespace);setSelectedResourceType(type)
+        const data={cluster_id:clusterId,namespace,resource_name:requested.name,resource_type:type,container:requested.container}
+        if(requested.mode==='logs')logForm.setFieldsValue(data)
+        else form.setFieldsValue(data)
+        void fetchNamespaces(clusterId); void fetchResourceNames(clusterId,type,namespace)
+      }
     } catch (error) {
       console.error('Failed to fetch clusters:', error)
     }
@@ -118,8 +133,11 @@ const AIDiagnosis: React.FC = () => {
 
   const handleClusterChange = (clusterId: number) => {
     setSelectedCluster(clusterId)
+    setSelectedNamespace('')
+    const current=mode==='logs'?logForm:form
+    current.setFieldsValue({namespace:undefined,resource_name:undefined,container:undefined})
     fetchNamespaces(clusterId)
-    fetchResourceNames(clusterId, selectedResourceType, selectedNamespace)
+    fetchResourceNames(clusterId, selectedResourceType, "")
   }
 
   const handleResourceTypeChange = (resourceType: string) => {
@@ -131,6 +149,8 @@ const AIDiagnosis: React.FC = () => {
 
   const handleNamespaceChange = (namespace: string) => {
     setSelectedNamespace(namespace)
+    const current=mode==='logs'?logForm:form
+    current.setFieldsValue({resource_name:undefined,container:undefined})
     if (selectedCluster) {
       fetchResourceNames(selectedCluster, selectedResourceType, namespace)
     }

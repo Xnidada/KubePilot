@@ -20,7 +20,9 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"reflect"
 )
 
 type KubectlExecutor interface {
@@ -40,6 +42,45 @@ func NewHandler() *Handler {
 
 func (h *Handler) SetKubectlExecutor(executor KubectlExecutor) {
 	h.kubectlExecutor = executor
+}
+
+// Show which settings would change without returning historical environment values.
+func templateChanges(current, target corev1.PodSpec) []string {
+	changes := []string{}
+	if len(current.Containers) != len(target.Containers) {
+		changes = append(changes, "容器数量")
+	}
+	for i, a := range current.Containers {
+		if i >= len(target.Containers) {
+			break
+		}
+		b := target.Containers[i]
+		if a.Image != b.Image {
+			changes = append(changes, a.Name+" 镜像 "+a.Image+" → "+b.Image)
+		}
+		if !reflect.DeepEqual(a.Env, b.Env) || !reflect.DeepEqual(a.EnvFrom, b.EnvFrom) {
+			changes = append(changes, a.Name+" 环境变量或引用")
+		}
+		if !reflect.DeepEqual(a.Resources, b.Resources) {
+			changes = append(changes, a.Name+" 资源规格")
+		}
+		if !reflect.DeepEqual(a.VolumeMounts, b.VolumeMounts) {
+			changes = append(changes, a.Name+" 挂载目录")
+		}
+		if !reflect.DeepEqual(a.Ports, b.Ports) {
+			changes = append(changes, a.Name+" 端口")
+		}
+		if !reflect.DeepEqual(a.Command, b.Command) || !reflect.DeepEqual(a.Args, b.Args) {
+			changes = append(changes, a.Name+" 启动命令")
+		}
+	}
+	if !reflect.DeepEqual(current.Volumes, target.Volumes) {
+		changes = append(changes, "存储卷引用")
+	}
+	if len(changes) == 0 && !reflect.DeepEqual(current, target) {
+		changes = append(changes, "其他容器或调度配置")
+	}
+	return changes
 }
 
 // Deployment handlers
@@ -71,14 +112,19 @@ func (h *Handler) ListDeployments(c *gin.Context) {
 	}
 
 	type DeploymentInfo struct {
-		Name      string   `json:"name"`
-		Namespace string   `json:"namespace"`
-		Status    string   `json:"status"`
-		Ready     string   `json:"ready"`
-		UpToDate  int32    `json:"up_to_date"`
-		Available int32    `json:"available"`
-		Age       string   `json:"age"`
-		Images    []string `json:"images"`
+		Desired    int32    `json:"desired"`
+		Generation int64    `json:"generation"`
+		Revision   string   `json:"revision"`
+		Managed    bool     `json:"managed"`
+		Template   string   `json:"template"`
+		Name       string   `json:"name"`
+		Namespace  string   `json:"namespace"`
+		Status     string   `json:"status"`
+		Ready      string   `json:"ready"`
+		UpToDate   int32    `json:"up_to_date"`
+		Available  int32    `json:"available"`
+		Age        string   `json:"age"`
+		Images     []string `json:"images"`
 	}
 
 	allowed := authz.AllowedNamespaceSet(c)
@@ -98,15 +144,10 @@ func (h *Handler) ListDeployments(c *gin.Context) {
 			replicas = *d.Spec.Replicas
 		}
 
-		// 检查是否处于Terminating状态
-		status := "Active"
-		if d.DeletionTimestamp != nil {
-			status = "Terminating"
-		} else if d.Status.ReadyReplicas < replicas {
-			status = "Updating"
-		}
-
+		status := k8s.DeploymentState(&d)
 		result = append(result, DeploymentInfo{
+			Desired: replicas, Generation: d.Generation, Revision: d.Annotations["deployment.kubernetes.io/revision"],
+			Managed: d.Labels["app.kubernetes.io/managed-by"] == "kubepilot", Template: d.Labels["kubepilot.io/template"],
 			Name:      d.Name,
 			Namespace: d.Namespace,
 			Status:    status,
@@ -373,7 +414,9 @@ func (h *Handler) ScaleDeployment(c *gin.Context) {
 	name := c.Param("name")
 
 	var req struct {
-		Replicas int32 `json:"replicas"`
+		Replicas    *int32 `json:"replicas" binding:"required,min=0"`
+		Generation  int64  `json:"generation"`
+		ConfirmStop bool   `json:"confirm_stop"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request")
@@ -393,7 +436,15 @@ func (h *Handler) ScaleDeployment(c *gin.Context) {
 		return
 	}
 
-	deployment.Spec.Replicas = &req.Replicas
+	if req.Generation != 0 && req.Generation != deployment.Generation {
+		response.Error(c, 409, "应用已变更，请刷新后重试")
+		return
+	}
+	if *req.Replicas == 0 && !req.ConfirmStop {
+		response.BadRequest(c, "请确认暂停应用，实例数为零将停止服务")
+		return
+	}
+	deployment.Spec.Replicas = req.Replicas
 	_, err = client.Clientset.AppsV1().Deployments(namespace).Update(ctx, deployment, metav1.UpdateOptions{})
 	if err != nil {
 		response.InternalError(c, err.Error())
@@ -432,8 +483,21 @@ func (h *Handler) UpdateDeployment(c *gin.Context) {
 		return
 	}
 
+	if req.Service != nil && (req.Service.Create || req.Service.Name != "") {
+		action := "edit"
+		if req.Service.Name == "" {
+			action = "create"
+		}
+		if !authz.EnsureScope(c, "services", action, uint(clusterID), namespace) {
+			return
+		}
+	}
 	// 更新副本数
 	if req.Replicas != nil {
+		if *req.Replicas == 0 && !req.ConfirmStop {
+			response.BadRequest(c, "缩容至零前需确认停服")
+			return
+		}
 		deployment.Spec.Replicas = req.Replicas
 	}
 
@@ -447,7 +511,12 @@ func (h *Handler) UpdateDeployment(c *gin.Context) {
 			labels[k] = v
 		}
 		deployment.Labels = labels
-		deployment.Spec.Template.Labels = labels
+		if deployment.Spec.Template.Labels == nil {
+			deployment.Spec.Template.Labels = map[string]string{}
+		}
+		for key, value := range req.Labels {
+			deployment.Spec.Template.Labels[key] = value
+		}
 	}
 
 	// 更新注解
@@ -459,6 +528,34 @@ func (h *Handler) UpdateDeployment(c *gin.Context) {
 	// 更新容器配置
 	if len(req.Containers) > 0 {
 		containers := buildContainers(req.Containers)
+		for i, updated := range containers {
+			for _, old := range deployment.Spec.Template.Spec.Containers {
+				if updated.Name != old.Name {
+					continue
+				}
+				// Preserve fields that the graphical editor does not model.
+				if updated.StartupProbe == nil {
+					updated.StartupProbe = old.StartupProbe
+				}
+				if updated.Lifecycle == nil {
+					updated.Lifecycle = old.Lifecycle
+				}
+				if updated.SecurityContext == nil {
+					updated.SecurityContext = old.SecurityContext
+				}
+				if updated.WorkingDir == "" {
+					updated.WorkingDir = old.WorkingDir
+				}
+				updated.EnvFrom = old.EnvFrom
+				if strings.Join(old.Command, " ") == strings.Join(updated.Command, " ") {
+					updated.Command = old.Command
+				}
+				if strings.Join(old.Args, " ") == strings.Join(updated.Args, " ") {
+					updated.Args = old.Args
+				}
+				containers[i] = updated
+			}
+		}
 		deployment.Spec.Template.Spec.Containers = containers
 	}
 
@@ -584,7 +681,11 @@ func (h *Handler) UpdateDeployment(c *gin.Context) {
 					}
 					service.Spec.Ports = svcPorts
 				}
-				client.Clientset.CoreV1().Services(namespace).Update(ctx, service, metav1.UpdateOptions{})
+				_, err = client.Clientset.CoreV1().Services(namespace).Update(ctx, service, metav1.UpdateOptions{})
+			}
+			if err != nil {
+				response.Error(c, 409, "应用配置已更新，但网络入口更新失败，请单独核对 Service 及端口配置")
+				return
 			}
 		} else if req.Service.Create {
 			// 创建新Service
@@ -628,7 +729,10 @@ func (h *Handler) UpdateDeployment(c *gin.Context) {
 					Ports:    svcPorts,
 				},
 			}
-			client.Clientset.CoreV1().Services(namespace).Create(ctx, service, metav1.CreateOptions{})
+			if _, err := client.Clientset.CoreV1().Services(namespace).Create(ctx, service, metav1.CreateOptions{}); err != nil {
+				response.Error(c, 409, "应用配置已更新，但网络入口创建失败，请检查同名服务和端口")
+				return
+			}
 		}
 	}
 
@@ -637,6 +741,7 @@ func (h *Handler) UpdateDeployment(c *gin.Context) {
 
 // UpdateDeploymentRequest 更新Deployment请求
 type UpdateDeploymentRequest struct {
+	ConfirmStop    bool                 `json:"confirm_stop"`
 	Replicas       *int32               `json:"replicas"`
 	Labels         map[string]string    `json:"labels"`
 	Annotations    map[string]string    `json:"annotations"`
@@ -719,15 +824,18 @@ func (h *Handler) GetDeploymentHistory(c *gin.Context) {
 	}
 
 	type RevisionInfo struct {
-		Revision    int               `json:"revision"`
-		Replicas    int32             `json:"replicas"`
-		CreateTime  string            `json:"create_time"`
-		Images      string            `json:"images"`
-		Annotations map[string]string `json:"annotations,omitempty"`
+		Revision   int      `json:"revision"`
+		Replicas   int32    `json:"replicas"`
+		CreateTime string   `json:"create_time"`
+		Images     string   `json:"images"`
+		Changes    []string `json:"changes"`
 	}
 
 	revisions := make([]RevisionInfo, 0)
 	for _, rs := range replicaSets.Items {
+		if !metav1.IsControlledBy(&rs, deployment) {
+			continue
+		}
 		revision := 0
 		if v, ok := rs.Annotations["deployment.kubernetes.io/revision"]; ok {
 			revision, _ = strconv.Atoi(v)
@@ -742,11 +850,11 @@ func (h *Handler) GetDeploymentHistory(c *gin.Context) {
 		}
 
 		revisions = append(revisions, RevisionInfo{
-			Revision:    revision,
-			Replicas:    *rs.Spec.Replicas,
-			CreateTime:  rs.CreationTimestamp.Format("2006-01-02 15:04:05"),
-			Images:      images,
-			Annotations: rs.Annotations,
+			Revision:   revision,
+			Replicas:   *rs.Spec.Replicas,
+			CreateTime: rs.CreationTimestamp.Format("2006-01-02 15:04:05"),
+			Images:     images,
+			Changes:    templateChanges(deployment.Spec.Template.Spec, rs.Spec.Template.Spec),
 		})
 	}
 
@@ -780,7 +888,8 @@ func (h *Handler) RollbackDeployment(c *gin.Context) {
 	name := c.Param("name")
 
 	var req struct {
-		Revision int `json:"revision"`
+		Revision int    `json:"revision" binding:"min=1"`
+		From     string `json:"from"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request: "+err.Error())
@@ -814,6 +923,9 @@ func (h *Handler) RollbackDeployment(c *gin.Context) {
 
 	var targetRS *appsv1.ReplicaSet
 	for _, rs := range replicaSets.Items {
+		if !metav1.IsControlledBy(&rs, deployment) {
+			continue
+		}
 		revision := 0
 		if v, ok := rs.Annotations["deployment.kubernetes.io/revision"]; ok {
 			revision, _ = strconv.Atoi(v)
@@ -829,15 +941,18 @@ func (h *Handler) RollbackDeployment(c *gin.Context) {
 		return
 	}
 
-	// 执行回滚 - 更新Deployment的Pod模板为目标Revision
-	deployment.Spec.Template = targetRS.Spec.Template
-	_, err = client.Clientset.AppsV1().Deployments(namespace).Update(ctx, deployment, metav1.UpdateOptions{})
-	if err != nil {
-		response.InternalError(c, err.Error())
+	if req.From != "" && req.From != deployment.Annotations["deployment.kubernetes.io/revision"] {
+		response.Error(c, 409, "当前版本已改变，请重新检查差异")
 		return
 	}
-
-	response.SuccessWithMessage(c, fmt.Sprintf("rollback to revision %d successful", req.Revision), nil)
+	deployment.Spec.Template = *targetRS.Spec.Template.DeepCopy()
+	delete(deployment.Spec.Template.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+	updated, err := client.Clientset.AppsV1().Deployments(namespace).Update(ctx, deployment, metav1.UpdateOptions{})
+	if err != nil {
+		response.InternalError(c, "回退请求未被接受，请刷新检查当前版本")
+		return
+	}
+	response.Success(c, gin.H{"generation": updated.Generation, "status": "submitted"})
 }
 
 func (h *Handler) CreateDeployment(c *gin.Context) {
@@ -948,6 +1063,7 @@ func (h *Handler) ListPods(c *gin.Context) {
 	}
 
 	type PodInfo struct {
+		Owner     string `json:"owner,omitempty"`
 		Name      string `json:"name"`
 		Namespace string `json:"namespace"`
 		Status    string `json:"status"`
@@ -976,13 +1092,13 @@ func (h *Handler) ListPods(c *gin.Context) {
 			restarts += cs.RestartCount
 		}
 
-		// 检查是否处于Terminating状态
-		status := string(p.Status.Phase)
-		if p.DeletionTimestamp != nil {
-			status = "Terminating"
+		status := k8s.PodState(&p)
+		owner := ""
+		if ref := metav1.GetControllerOf(&p); ref != nil {
+			owner = ref.Kind + "/" + ref.Name
 		}
-
 		result = append(result, PodInfo{
+			Owner:     owner,
 			Name:      p.Name,
 			Namespace: p.Namespace,
 			Status:    status,
@@ -1298,23 +1414,10 @@ func (h *Handler) GetDeploymentServices(c *gin.Context) {
 		return
 	}
 
-	// 查找selector匹配的Services
-	selectorLabels := deployment.Spec.Selector.MatchLabels
-	if len(selectorLabels) == 0 {
-		response.Success(c, []interface{}{})
+	if !authz.EnsureScope(c, "services", "view", uint(clusterID), namespace) {
 		return
 	}
-
-	// 构建label selector字符串
-	selectorParts := make([]string, 0)
-	for k, v := range selectorLabels {
-		selectorParts = append(selectorParts, k+"="+v)
-	}
-	selector := strings.Join(selectorParts, ",")
-
-	services, err := client.Clientset.CoreV1().Services(namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector,
-	})
+	services, err := client.Clientset.CoreV1().Services(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		response.InternalError(c, err.Error())
 		return
@@ -1339,6 +1442,9 @@ func (h *Handler) GetDeploymentServices(c *gin.Context) {
 
 	result := make([]ServiceInfo, 0)
 	for _, svc := range services.Items {
+		if len(svc.Spec.Selector) == 0 || !labels.SelectorFromSet(svc.Spec.Selector).Matches(labels.Set(deployment.Spec.Template.Labels)) {
+			continue
+		}
 		ports := make([]ServicePortInfo, 0)
 		for _, p := range svc.Spec.Ports {
 			ports = append(ports, ServicePortInfo{
@@ -2124,6 +2230,7 @@ func (h *Handler) ListPVCs(c *gin.Context) {
 	}
 
 	type PVCInfo struct {
+		UID          string `json:"uid"`
 		Name         string `json:"name"`
 		Namespace    string `json:"namespace"`
 		Status       string `json:"status"`
@@ -2163,6 +2270,7 @@ func (h *Handler) ListPVCs(c *gin.Context) {
 		}
 
 		result = append(result, PVCInfo{
+			UID:          string(pvc.UID),
 			Name:         pvc.Name,
 			Namespace:    pvc.Namespace,
 			Status:       string(pvc.Status.Phase),
@@ -2228,14 +2336,16 @@ func (h *Handler) CreatePVC(c *gin.Context) {
 		return
 	}
 
+	if !authz.EnsureScope(c, "pvcs", "create", uint(clusterID), req.Namespace) {
+		return
+	}
 	accessModes := make([]corev1.PersistentVolumeAccessMode, 0)
 	for _, mode := range req.AccessModes {
 		accessModes = append(accessModes, corev1.PersistentVolumeAccessMode(mode))
 	}
-
 	capacity, err := resource.ParseQuantity(req.Capacity)
-	if err != nil {
-		response.BadRequest(c, "invalid capacity: "+err.Error())
+	if err != nil || capacity.Sign() <= 0 {
+		response.BadRequest(c, "请填写有效容量，例如 5Gi")
 		return
 	}
 
@@ -2284,8 +2394,30 @@ func (h *Handler) DeletePVC(c *gin.Context) {
 		return
 	}
 
-	ctx := context.Background()
-	err = client.Clientset.CoreV1().PersistentVolumeClaims(namespace).Delete(ctx, name, metav1.DeleteOptions{})
+	ctx := c.Request.Context()
+	if !authz.EnsureScope(c, "pvcs", "view", uint(clusterID), namespace) {
+		return
+	}
+	if c.GetHeader("X-Confirm-Volume") != namespace+"/"+name {
+		response.BadRequest(c, "请确认完整的数据卷名称")
+		return
+	}
+	api := client.Clientset.CoreV1().PersistentVolumeClaims(namespace)
+	claim, err := api.Get(ctx, name, metav1.GetOptions{})
+	if err != nil || string(claim.UID) != c.GetHeader("X-Volume-UID") {
+		response.Error(c, 409, "数据卷已变化或不可用，请刷新")
+		return
+	}
+	inUse, err := claimInUse(ctx, client.Clientset, namespace, name)
+	if err != nil {
+		response.Error(c, 409, "无法核验数据卷引用，取消删除")
+		return
+	}
+	if inUse {
+		response.Error(c, 409, "仍有实例或工作负载引用此卷，请先迁移数据并解除引用")
+		return
+	}
+	err = api.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &claim.UID, ResourceVersion: &claim.ResourceVersion}})
 	if err != nil {
 		response.InternalError(c, err.Error())
 		return
@@ -2921,6 +3053,10 @@ func (h *Handler) BatchOperation(c *gin.Context) {
 		return
 	}
 
+	if c.Param("id") != strconv.FormatUint(uint64(req.ClusterID), 10) {
+		response.BadRequest(c, "批量操作目标集群不一致，请刷新")
+		return
+	}
 	for _, res := range req.Resources {
 		ns := res.Namespace
 		if strings.ToLower(res.Kind) == "node" {
