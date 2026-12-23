@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/kubepilot/kubepilot/internal/k8s"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -54,128 +53,43 @@ func VeleroAvailable(ctx context.Context, clusterID uint) (bool, error) {
 	return false, nil
 }
 
-func createVeleroBackup(ctx context.Context, clusterID uint, name, ttl, storageLocation string, namespaces, resources []string) error {
-	dyn, err := dynamicClientFor(clusterID)
-	if err != nil {
-		return err
-	}
-	spec := map[string]interface{}{
-		"ttl": ttl,
-	}
-	if loc := strings.TrimSpace(storageLocation); loc != "" {
-		spec["storageLocation"] = loc
-	}
-	if len(namespaces) > 0 {
-		spec["includedNamespaces"] = namespaces
-	}
-	if len(resources) > 0 {
-		spec["includedResources"] = resources
-	}
-	obj := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "velero.io/v1",
-			"kind":       "Backup",
-			"metadata": map[string]interface{}{
-				"name":      name,
-				"namespace": veleroNamespace,
-			},
-			"spec": spec,
-		},
-	}
-	_, err = dyn.Resource(veleroBackupGVR).Namespace(veleroNamespace).Create(ctx, obj, metav1.CreateOptions{})
-	return err
-}
-
-func waitVeleroBackup(ctx context.Context, clusterID uint, name string, timeout time.Duration) (phase string, err error) {
+// Only resources returned by a successful Create are tracked. A conflicting
+// object with the same name must never be treated as our backup or restore.
+func submit(ctx context.Context, clusterID uint, kind, name string, spec map[string]any) (string, error) {
 	dyn, err := dynamicClientFor(clusterID)
 	if err != nil {
 		return "", err
 	}
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		obj, getErr := dyn.Resource(veleroBackupGVR).Namespace(veleroNamespace).Get(ctx, name, metav1.GetOptions{})
-		if getErr != nil {
-			return "", getErr
-		}
-		phase, _, _ = unstructured.NestedString(obj.Object, "status", "phase")
-		switch phase {
-		case "Completed", "PartiallyFailed", "Failed", "FailedValidation":
-			return phase, nil
-		}
-		time.Sleep(3 * time.Second)
+	gvr := veleroBackupGVR
+	if kind == "Restore" {
+		gvr = veleroRestoreGVR
 	}
-	return phase, fmt.Errorf("timed out waiting for velero backup %s", name)
-}
-
-// deleteVeleroBackup removes the Velero Backup CR if present. NotFound is ignored.
-func deleteVeleroBackup(ctx context.Context, clusterID uint, name string) error {
-	dyn, err := dynamicClientFor(clusterID)
-	if err != nil {
-		return err
-	}
-	err = dyn.Resource(veleroBackupGVR).Namespace(veleroNamespace).Delete(ctx, name, metav1.DeleteOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	return nil
-}
-
-// deleteVeleroRestore removes the Velero Restore CR if present. NotFound is ignored.
-func deleteVeleroRestore(ctx context.Context, clusterID uint, name string) error {
-	dyn, err := dynamicClientFor(clusterID)
-	if err != nil {
-		return err
-	}
-	err = dyn.Resource(veleroRestoreGVR).Namespace(veleroNamespace).Delete(ctx, name, metav1.DeleteOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	return nil
-}
-
-func createVeleroRestore(ctx context.Context, clusterID uint, restoreName, backupName string, namespaces []string) error {
-	dyn, err := dynamicClientFor(clusterID)
-	if err != nil {
-		return err
-	}
-	spec := map[string]interface{}{
-		"backupName": backupName,
-	}
-	if len(namespaces) > 0 {
-		spec["includedNamespaces"] = namespaces
-	}
-	obj := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "velero.io/v1",
-			"kind":       "Restore",
-			"metadata": map[string]interface{}{
-				"name":      restoreName,
-				"namespace": veleroNamespace,
-			},
-			"spec": spec,
-		},
-	}
-	_, err = dyn.Resource(veleroRestoreGVR).Namespace(veleroNamespace).Create(ctx, obj, metav1.CreateOptions{})
-	return err
-}
-
-func waitVeleroRestore(ctx context.Context, clusterID uint, name string, timeout time.Duration) (phase string, err error) {
-	dyn, err := dynamicClientFor(clusterID)
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "velero.io/v1", "kind": kind,
+		"metadata": map[string]any{"name": name, "namespace": veleroNamespace},
+		"spec":     spec,
+	}}
+	result, err := dyn.Resource(gvr).Namespace(veleroNamespace).Create(ctx, obj, metav1.CreateOptions{})
 	if err != nil {
 		return "", err
 	}
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		obj, getErr := dyn.Resource(veleroRestoreGVR).Namespace(veleroNamespace).Get(ctx, name, metav1.GetOptions{})
-		if getErr != nil {
-			return "", getErr
-		}
-		phase, _, _ = unstructured.NestedString(obj.Object, "status", "phase")
-		switch phase {
-		case "Completed", "PartiallyFailed", "Failed", "FailedValidation":
-			return phase, nil
-		}
-		time.Sleep(3 * time.Second)
+	if result.GetUID() == "" {
+		return "", fmt.Errorf("missing Velero UID")
 	}
-	return phase, fmt.Errorf("timed out waiting for velero restore %s", name)
+	return string(result.GetUID()), nil
+}
+
+func objectStatus(ctx context.Context, id uint, gvr schema.GroupVersionResource, name, uid string) (*unstructured.Unstructured, error) {
+	dyn, err := dynamicClientFor(id)
+	if err != nil {
+		return nil, err
+	}
+	item, err := dyn.Resource(gvr).Namespace(veleroNamespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if uid == "" || string(item.GetUID()) != uid {
+		return nil, fmt.Errorf("Velero UID mismatch")
+	}
+	return item, nil
 }

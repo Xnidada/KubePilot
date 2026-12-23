@@ -1,7 +1,8 @@
+import { useLocation } from 'react-router-dom'
 import { useState, useEffect, useCallback } from 'react'
 import {
   Card, Table, Button, Typography, message, Tag, Modal, Form, Input, Select,
-  Tabs, Popconfirm, Space, Tooltip, Switch
+  Alert, Tabs, Popconfirm, Space, Tooltip, Switch
 } from 'antd'
 import {
   PlusOutlined, DeleteOutlined, CloudDownloadOutlined,
@@ -57,6 +58,7 @@ function parseJSONArray(raw?: string): string {
 }
 
 const Backup: React.FC = () => {
+  const location=useLocation()
   const [clusters, setClusters] = useState<Cluster[]>([])
   const [backups, setBackups] = useState<BackupRecordItem[]>([])
   const [schedules, setSchedules] = useState<BackupScheduleItem[]>([])
@@ -77,6 +79,15 @@ const Backup: React.FC = () => {
   const [form] = Form.useForm()
   const [scheduleForm] = Form.useForm()
   const [restoreForm] = Form.useForm()
+
+  useEffect(()=>{
+    const target=location.state?.target
+    if(target?.ns&&target.cluster){
+      setBackupModalVisible(true)
+      form.setFieldsValue({cluster_id:target.cluster,namespaces:target.ns,
+        backup_name:('kp-'+(location.state.app||'app')).slice(0,40)+'-'+Math.floor(Date.now()/1000),ttl:'720h'})
+    }
+  },[location.state,form])
 
   const fetchSchedules = useCallback(async () => {
     try {
@@ -203,7 +214,7 @@ const Backup: React.FC = () => {
           namespaces,
           ttl: values.ttl || '720h',
           storage_location: values.storage_location || '',
-          status: values.status || 'active',
+          status: editingSchedule.velero_confirmed ? values.status : undefined,
         })
         message.success('备份计划已更新')
       } else {
@@ -261,8 +272,8 @@ const Backup: React.FC = () => {
     { title: '备份名称', dataIndex: 'backup_name', key: 'name' },
     {
       title: '状态', dataIndex: 'status', key: 'status',
-      render: (s) => (
-        <Tag color={s === 'completed' ? 'success' : s === 'failed' ? 'error' : 'processing'}>
+      render: (s, record) => !record.phase && s !== 'pending' ? <Tag color="warning">历史记录 · 未核验</Tag> : (
+        <Tag title={record.phase} color={s === 'completed' ? 'success' : s === 'failed' ? 'error' : 'processing'}>
           {s === 'completed' ? '完成' : s === 'failed' ? '失败' : s === 'in_progress' ? '进行中' : '等待中'}
         </Tag>
       )
@@ -277,11 +288,11 @@ const Backup: React.FC = () => {
       title: '操作', key: 'action', width: 150,
       render: (_, record) => (
         <Space size={0}>
-          <Tooltip title={record.status === 'completed' ? '从此备份恢复' : '仅完成状态可恢复'}>
+          <Tooltip title={record.status === 'completed' && record.phase === 'Completed' ? '从此备份恢复' : '仅可恢复经 Velero 核验的备份'}>
             <Button
               type="link"
               icon={<RollbackOutlined />}
-              disabled={record.status !== 'completed'}
+              disabled={record.status !== 'completed' || record.phase !== 'Completed'}
               onClick={() => openRestore(record)}
             />
           </Tooltip>
@@ -317,7 +328,7 @@ const Backup: React.FC = () => {
       title: '状态', dataIndex: 'status', key: 'status',
       render: (s) => (
         <Tag color={s === 'active' ? 'success' : 'default'}>
-          {s === 'active' ? '活跃' : s === 'paused' ? '已暂停' : s}
+          {s === 'active' ? '活跃' : s === 'paused' ? '已暂停' : s === 'unconfirmed' ? '待确认' : s}
         </Tag>
       )
     },
@@ -345,10 +356,13 @@ const Backup: React.FC = () => {
                 type="link"
                 icon={<PlayCircleOutlined />}
                 disabled={!record.schedule}
-                onClick={async () => {
-                  try { await resumeBackupSchedule(record.id); message.success('已恢复'); fetchSchedules() }
-                  catch (e: any) { message.error(e?.message || '恢复失败') }
-                }}
+                onClick={() => Modal.confirm({
+                  title: '启用真实 Velero 备份？',
+                  content: <div>计划「{record.name}」将按 {record.schedule} 写入 {record.storage_location || '默认备份存储'}。<br />
+                    命名空间 {parseJSONArray(record.namespaces) || '全部'} · 资源 {parseJSONArray(record.resources) || '全部'} · 保留 {record.ttl}</div>,
+                  okText: '确认并启用', cancelText: '取消',
+                  onOk: async () => { await resumeBackupSchedule(record.id); message.success('已启用'); fetchSchedules() },
+                })}
               />
             </Tooltip>
           )}
@@ -379,8 +393,8 @@ const Backup: React.FC = () => {
     { title: '备份 ID', dataIndex: 'backup_id', key: 'backup_id', width: 90 },
     {
       title: '状态', dataIndex: 'status', key: 'status',
-      render: (s) => (
-        <Tag color={s === 'completed' ? 'success' : s === 'failed' ? 'error' : 'processing'}>
+      render: (s, record) => !record.phase && s !== 'pending' ? <Tag color="warning">历史记录 · 未核验</Tag> : (
+        <Tag title={record.phase} color={s === 'completed' ? 'success' : s === 'failed' ? 'error' : 'processing'}>
           {s === 'completed' ? '完成' : s === 'failed' ? '失败' : s === 'in_progress' ? '进行中' : '等待中'}
         </Tag>
       )
@@ -426,6 +440,7 @@ const Backup: React.FC = () => {
         </Space>
       </div>
 
+      <Alert style={{ marginBottom: 16 }} type="info" showIcon message="只有 Velero 返回完成状态的备份才可恢复。旧版未核验记录不能用于恢复，待确认计划不会自动执行。请另外核对持久卷快照或文件备份结果。" />
       <ModuleHealthAlert
         module="backup"
         title="备份模块异常"
@@ -535,6 +550,7 @@ const Backup: React.FC = () => {
         onOk={() => form.submit()}
         width={500}
       >
+        <Alert type="warning" showIcon message="将备份所选命名空间内的资源，可能包含其他应用与凭据。请确认存储位置和数据范围，另行核实文件与快照覆盖。"/>
         <Form form={form} layout="vertical" onFinish={handleCreateBackup}>
           <Form.Item name="cluster_id" label="集群" rules={[{ required: true }]}>
             <Select options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
@@ -567,6 +583,7 @@ const Backup: React.FC = () => {
         onOk={() => scheduleForm.submit()}
         width={520}
       >
+        <Alert type="info" showIcon message="启用的计划会定时将所选数据备份到 Velero 存储。" />
         <Form form={scheduleForm} layout="vertical" onFinish={handleSaveSchedule}>
           <Form.Item name="name" label="计划名称" rules={[{ required: true, message: '请输入名称' }]}>
             <Input placeholder="例如: nightly-full" />
@@ -586,7 +603,7 @@ const Backup: React.FC = () => {
             <Input placeholder="0 2 * * *" allowClear={!!editingSchedule} />
           </Form.Item>
           {editingSchedule ? (
-            <Form.Item name="status" label="状态">
+            <Form.Item name="status" label="状态" hidden={!editingSchedule.velero_confirmed}>
               <Select options={[
                 { label: '活跃', value: 'active' },
                 { label: '已暂停', value: 'paused' },
@@ -617,10 +634,11 @@ const Backup: React.FC = () => {
         onOk={() => restoreForm.submit()}
         width={500}
       >
+        <Alert message="恢复会向原集群写入资源。请核对命名空间及数据备份，留空将恢复所选备份中的全部命名空间。" showIcon type="warning" />
         <Form form={restoreForm} layout="vertical" onFinish={handleCreateRestore}>
           <Form.Item name="backup_id" hidden><Input /></Form.Item>
           <Form.Item name="cluster_id" label="目标集群" rules={[{ required: true }]}>
-            <Select options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
+            <Select disabled options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
           </Form.Item>
           <Form.Item name="namespaces" label="命名空间（逗号分隔，留空为全量）">
             <Input placeholder="例如: default" />

@@ -73,7 +73,7 @@ func (s *Scheduler) Start() error {
 // Refresh makes schedule edits on standby replicas visible to the elected leader.
 func (s *Scheduler) Refresh() error {
 	var schedules []model.BackupSchedule
-	if err := s.db.Where("status = ?", "active").Find(&schedules).Error; err != nil {
+	if err := s.db.Where("status = ? AND velero_confirmed = ?", "active", true).Find(&schedules).Error; err != nil {
 		return fmt.Errorf("list backup schedules: %w", err)
 	}
 	active := make(map[uint]bool, len(schedules))
@@ -180,7 +180,7 @@ func (s *Scheduler) trigger(scheduleID uint) {
 		s.logger.Warn("scheduled backup missing", zap.Uint("id", scheduleID), zap.Error(err))
 		return
 	}
-	if schedule.Status != "active" || strings.TrimSpace(schedule.Schedule) == "" {
+	if !schedule.VeleroConfirmed || schedule.Status != "active" || strings.TrimSpace(schedule.Schedule) == "" {
 		s.Remove(scheduleID)
 		return
 	}

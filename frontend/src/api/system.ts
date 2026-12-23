@@ -545,6 +545,7 @@ export const resetEventForwardStats = () => {
 // ==================== 备份 ====================
 
 export interface BackupScheduleItem {
+  velero_confirmed: boolean
   id: number
   name: string
   cluster_id: number
@@ -559,6 +560,7 @@ export interface BackupScheduleItem {
 }
 
 export interface BackupRecordItem {
+  phase?: string
   id: number
   backup_name: string
   cluster_id: number
@@ -574,6 +576,7 @@ export interface BackupRecordItem {
 }
 
 export interface RestoreRecordItem {
+  phase?: string
   id: number
   backup_id: number
   cluster_id: number
@@ -609,7 +612,7 @@ export const pauseBackupSchedule = (id: number) =>
   post<{ code: number; data: BackupScheduleItem }>(`/backups/schedules/${id}/pause`)
 
 export const resumeBackupSchedule = (id: number) =>
-  post<{ code: number; data: BackupScheduleItem }>(`/backups/schedules/${id}/resume`)
+  post<{ code: number; data: BackupScheduleItem }>(`/backups/schedules/${id}/resume`, { confirm_velero: true })
 
 export const clearBackupCron = (id: number) =>
   del<{ code: number; data: BackupScheduleItem }>(`/backups/schedules/${id}/cron`)

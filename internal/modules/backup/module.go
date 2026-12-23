@@ -15,6 +15,7 @@ import (
 
 type Module struct {
 	module.Base
+	cancel    context.CancelFunc
 	handler   *backupHandler.Handler
 	scheduler *backupHandler.Scheduler
 }
@@ -78,15 +79,31 @@ func (m *Module) ensureHandler(host *module.Host) *backupHandler.Handler {
 
 func (m *Module) Start(ctx context.Context, host *module.Host) error {
 	h := m.ensureHandler(host)
+	// Schedules made by the simulator have never been approved for external writes.
+	if err := host.DB.Model(&model.BackupSchedule{}).Where("status = ? AND velero_confirmed = ?", "active", false).
+		UpdateColumn("status", "unconfirmed").Error; err != nil {
+		return err
+	}
+
 	logger := host.Logger
 	if logger == nil {
 		logger = zap.NewNop()
 	}
 	m.scheduler = backupHandler.NewScheduler(host.DB, logger, h)
-	return m.scheduler.Start()
+	if err := m.scheduler.Start(); err != nil {
+		return err
+	}
+	reconcileCtx, cancel := context.WithCancel(ctx)
+	m.cancel = cancel
+	h.StartReconciler(reconcileCtx)
+	return nil
 }
 
 func (m *Module) Stop(ctx context.Context) error {
+	if m.cancel != nil {
+		m.cancel()
+		m.cancel = nil
+	}
 	if m.scheduler != nil {
 		m.scheduler.Stop()
 		m.scheduler = nil

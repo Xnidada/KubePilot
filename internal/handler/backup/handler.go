@@ -1,8 +1,10 @@
 package backup
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"strings"
 	"time"
 
@@ -88,6 +90,7 @@ func (h *Handler) CreateBackupSchedule(c *gin.Context) {
 		TTL:             req.TTL,
 		StorageLocation: req.StorageLocation,
 		Status:          "active",
+		VeleroConfirmed: true,
 	}
 
 	if err := h.db.Create(&schedule).Error; err != nil {
@@ -177,6 +180,10 @@ func (h *Handler) UpdateBackupSchedule(c *gin.Context) {
 			response.BadRequest(c, "status must be active or paused")
 			return
 		}
+		if st == "active" && !schedule.VeleroConfirmed {
+			response.BadRequest(c, "旧备份计划需要先确认启用 Velero")
+			return
+		}
 		updates["status"] = st
 	}
 	if req.Schedule != nil {
@@ -252,7 +259,20 @@ func (h *Handler) ResumeBackupSchedule(c *gin.Context) {
 		response.BadRequest(c, "cannot resume: cron schedule is empty")
 		return
 	}
-	if err := h.db.Model(&schedule).Update("status", "active").Error; err != nil {
+	if !schedule.VeleroConfirmed {
+		var input struct {
+			Confirm bool `json:"confirm_velero"`
+		}
+		if c.ShouldBindJSON(&input) != nil || !input.Confirm {
+			response.BadRequest(c, "请确认允许将数据写入 Velero 存储")
+			return
+		}
+	}
+	if err := ValidateCron(schedule.Schedule); err != nil {
+		response.BadRequest(c, "请先修正备份时间表达式")
+		return
+	}
+	if err := h.db.Model(&schedule).Updates(map[string]any{"status": "active", "velero_confirmed": true}).Error; err != nil {
 		response.InternalError(c, err.Error())
 		return
 	}
@@ -317,6 +337,21 @@ func (h *Handler) CreateBackup(c *gin.Context) {
 	if req.TTL == "" {
 		req.TTL = "720h"
 	}
+	if len(validation.IsDNS1123Label(req.BackupName)) != 0 {
+		response.BadRequest(c, "备份名称限小写字母、数字和短横线，最多 63 个字符")
+		return
+	}
+	if ttl, err := time.ParseDuration(req.TTL); err != nil || ttl <= 0 {
+		response.BadRequest(c, "保留时间必须是正数，例如 720h")
+		return
+	}
+	if !middleware.AllowProductionWrite(c, h.db, req.ClusterID) {
+		return
+	}
+	if ok, err := VeleroAvailable(c.Request.Context(), req.ClusterID); err != nil || !ok {
+		response.BadRequest(c, "Velero 未安装或不可访问，未创建备份")
+		return
+	}
 
 	namespacesJSON, _ := json.Marshal(req.Namespaces)
 	resourcesJSON, _ := json.Marshal(req.Resources)
@@ -337,39 +372,29 @@ func (h *Handler) CreateBackup(c *gin.Context) {
 	}
 
 	// 异步执行备份
-	go h.executeBackup(&record, req.TTL)
+	h.executeBackup(c.Request.Context(), &record, req.TTL, "")
+	if record.Status == "failed" {
+		response.Error(c, 409, "Velero 未接受备份，请检查同名备份、存储配置和权限")
+		return
+	}
 
 	response.Created(c, record)
 }
 
-// executeBackup 执行备份（模拟）
-func (h *Handler) executeBackup(record *model.BackupRecord, ttl string) {
-	// 更新状态为执行中
-	record.Status = "in_progress"
-	h.db.Save(record)
-
-	// 模拟备份过程
-	time.Sleep(5 * time.Second)
-
-	// 这里应该调用 Velero API 创建备份
-	// 目前模拟成功
-	record.Status = "completed"
-	record.VolumeSnapshots = 0
-	record.Errors = 0
-	record.Warnings = 0
-	now := time.Now()
-	record.CompletedAt = &now
-	h.db.Save(record)
-}
-
 // RunScheduledBackup creates a backup record from a schedule and executes it.
 func (h *Handler) RunScheduledBackup(schedule *model.BackupSchedule) {
+	if !schedule.VeleroConfirmed || schedule.Status != "active" {
+		return
+	}
+	if blocked, err := model.ProductionWriteBlocked(h.db, schedule.ClusterID); err != nil || blocked {
+		return
+	}
 	now := time.Now()
 	sid := schedule.ID
 	record := model.BackupRecord{
 		ScheduleID: &sid,
 		ClusterID:  schedule.ClusterID,
-		BackupName: fmt.Sprintf("%s-%d", schedule.Name, now.Unix()),
+		BackupName: fmt.Sprintf("kp-%d-%d", schedule.ID, now.Unix()),
 		Namespaces: schedule.Namespaces,
 		Resources:  schedule.Resources,
 		Status:     "pending",
@@ -378,7 +403,7 @@ func (h *Handler) RunScheduledBackup(schedule *model.BackupSchedule) {
 	if err := h.db.Create(&record).Error; err != nil {
 		return
 	}
-	h.executeBackup(&record, schedule.TTL)
+	h.executeBackup(context.Background(), &record, schedule.TTL, schedule.StorageLocation)
 }
 
 // ListBackupRecords 获取备份记录列表
@@ -432,13 +457,22 @@ func (h *Handler) CreateRestore(c *gin.Context) {
 		return
 	}
 
+	if backup.Status != "completed" || backup.Phase != "Completed" || backup.VeleroUID == "" || backup.ClusterID != req.ClusterID {
+		response.BadRequest(c, "仅可恢复同一集群中经过 Velero 核验的完整备份")
+		return
+	}
+	obj, err := objectStatus(c.Request.Context(), req.ClusterID, veleroBackupGVR, backup.BackupName, backup.VeleroUID)
+	if err != nil || statusOf(obj, false)["status"] != "completed" {
+		response.BadRequest(c, "原始备份已过期、不可用或状态异常")
+		return
+	}
 	namespacesJSON, _ := json.Marshal(req.Namespaces)
 
 	now := time.Now()
 	restore := model.RestoreRecord{
 		BackupID:    req.BackupID,
 		ClusterID:   req.ClusterID,
-		RestoreName: fmt.Sprintf("restore-%d", now.Unix()),
+		RestoreName: fmt.Sprintf("restore-%d", now.UnixNano()),
 		Namespaces:  string(namespacesJSON),
 		Status:      "pending",
 		StartedAt:   now,
@@ -449,26 +483,25 @@ func (h *Handler) CreateRestore(c *gin.Context) {
 		return
 	}
 
-	// 异步执行恢复
-	go h.executeRestore(&restore)
-
+	spec := map[string]any{"backupName": backup.BackupName}
+	if len(req.Namespaces) > 0 {
+		spec["includedNamespaces"] = stringsToAny(req.Namespaces)
+	}
+	uid, err := submit(c.Request.Context(), req.ClusterID, "Restore", restore.RestoreName, spec)
+	restore.Status, restore.Phase, restore.VeleroUID = "in_progress", "Submitted", uid
+	if err != nil {
+		restore.Status, restore.Phase, restore.Errors = "failed", "SubmitFailed", 1
+		restore.CompletedAt = &now
+	}
+	if h.db.Save(&restore).Error != nil {
+		response.InternalError(c, "无法保存恢复状态，请在 Velero 中核对")
+		return
+	}
+	if err != nil {
+		response.Error(c, 409, "Velero 未接受恢复，请检查目标集群和备份")
+		return
+	}
 	response.Created(c, restore)
-}
-
-// executeRestore 执行恢复（模拟）
-func (h *Handler) executeRestore(record *model.RestoreRecord) {
-	record.Status = "in_progress"
-	h.db.Save(record)
-
-	// 模拟恢复过程
-	time.Sleep(5 * time.Second)
-
-	record.Status = "completed"
-	record.Errors = 0
-	record.Warnings = 0
-	now := time.Now()
-	record.CompletedAt = &now
-	h.db.Save(record)
 }
 
 // ListRestoreRecords 获取恢复记录列表
