@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"github.com/kubepilot/kubepilot/internal/authz"
 	"github.com/kubepilot/kubepilot/internal/k8s"
 	"github.com/kubepilot/kubepilot/internal/model"
 	"github.com/kubepilot/kubepilot/internal/pkg/response"
@@ -123,79 +124,82 @@ func (h *CostHandler) GetResourceCost(c *gin.Context) {
 		return
 	}
 
-	ctx := context.Background()
-
-	// 获取所有命名空间
+	ctx := c.Request.Context()
 	namespaces, err := client.Clientset.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		response.InternalError(c, err.Error())
 		return
 	}
 
-	type NamespaceCost struct {
-		Namespace    string  `json:"namespace"`
-		CPURequest   int64   `json:"cpu_request"`   // mCPU
-		MemoryRequest int64  `json:"memory_request"` // MB
-		PodCount     int     `json:"pod_count"`
-		CPUCost      float64 `json:"cpu_cost"`
-		MemoryCost   float64 `json:"memory_cost"`
-		TotalCost    float64 `json:"total_cost"`
-	}
-
-	var costs []NamespaceCost
-	totalCost := 0.0
-
-	for _, ns := range namespaces.Items {
-		// 跳过系统命名空间
-		if ns.Name == "kube-system" || ns.Name == "kube-public" || ns.Name == "kube-node-lease" {
-			continue
-		}
-
-		// 获取命名空间下的 Pods
-		pods, err := client.Clientset.CoreV1().Pods(ns.Name).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			continue
-		}
-
-		var cpuTotal, memTotal int64
-		podCount := len(pods.Items)
-
-		for _, pod := range pods.Items {
-			for _, container := range pod.Spec.Containers {
-				if container.Resources.Requests != nil {
-					if cpu, ok := container.Resources.Requests[corev1.ResourceCPU]; ok {
-						cpuTotal += cpu.MilliValue()
-					}
-					if mem, ok := container.Resources.Requests[corev1.ResourceMemory]; ok {
-						memTotal += mem.Value() / (1024 * 1024) // 转换为 MB
-					}
-				}
-			}
-		}
-
-		// 计算成本（按月估算，假设 730 小时/月）
-		hoursPerMonth := 730.0
-		cpuCost := float64(cpuTotal) / 1000.0 * config.CPUPerUnit * hoursPerMonth
-		memCost := float64(memTotal) * config.MemPerUnit * hoursPerMonth
-		total := cpuCost + memCost
-
-		costs = append(costs, NamespaceCost{
-			Namespace:     ns.Name,
-			CPURequest:    cpuTotal,
-			MemoryRequest: memTotal,
-			PodCount:      podCount,
-			CPUCost:       cpuCost,
-			MemoryCost:    memCost,
-			TotalCost:     total,
-		})
-
-		totalCost += total
-	}
-
+	costs, totalCost := collectNamespaceCosts(ctx, client, namespaces.Items, authz.AllowedNamespaceSet(c), config)
 	response.Success(c, gin.H{
 		"namespaces": costs,
 		"total_cost": totalCost,
 		"currency":   config.Currency,
 		"config":     config,
 	})
+}
+
+type namespaceCost struct {
+	Namespace     string  `json:"namespace"`
+	CPURequest    int64   `json:"cpu_request"`    // mCPU
+	MemoryRequest int64   `json:"memory_request"` // MiB
+	PodCount      int     `json:"pod_count"`
+	CPUCost       float64 `json:"cpu_cost"`
+	MemoryCost    float64 `json:"memory_cost"`
+	TotalCost     float64 `json:"total_cost"`
+}
+
+func collectNamespaceCosts(ctx context.Context, client *k8s.ClusterClient, namespaces []corev1.Namespace, allowed map[string]struct{}, config model.CostConfig) ([]namespaceCost, float64) {
+	names := make([]string, 0, len(namespaces))
+	for i := range namespaces {
+		name := namespaces[i].Name
+		if name == "" || name == "kube-system" || name == "kube-public" || name == "kube-node-lease" {
+			continue
+		}
+		if _, ok := allowed[name]; allowed != nil && !ok {
+			continue
+		}
+		names = append(names, name)
+	}
+
+	// 仅在具备集群范围授权时合并查询，受限用户始终按获准的命名空间读取。
+	var requests map[string]podRequests
+	if allowed == nil && len(names) > 1 {
+		const selector = "metadata.namespace!=kube-system,metadata.namespace!=kube-public,metadata.namespace!=kube-node-lease"
+		requests = groupedPodRequests(ctx, client, selector, func(pod *corev1.Pod) string { return pod.Namespace })
+	}
+
+	var costs []namespaceCost
+	var totalCost float64
+	for _, name := range names {
+		if ctx.Err() != nil {
+			break
+		}
+		totals := requests[name]
+		if requests == nil {
+			pods, err := client.Clientset.CoreV1().Pods(name).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				continue
+			}
+			for i := range pods.Items {
+				totals.add(&pods.Items[i])
+			}
+		}
+
+		const hoursPerMonth = 730.0
+		cpuCost := float64(totals.cpuM) / 1000.0 * config.CPUPerUnit * hoursPerMonth
+		memCost := float64(totals.memoryMi) * config.MemPerUnit * hoursPerMonth
+		costs = append(costs, namespaceCost{
+			Namespace:     name,
+			CPURequest:    totals.cpuM,
+			MemoryRequest: totals.memoryMi,
+			PodCount:      totals.count,
+			CPUCost:       cpuCost,
+			MemoryCost:    memCost,
+			TotalCost:     cpuCost + memCost,
+		})
+		totalCost += cpuCost + memCost
+	}
+	return costs, totalCost
 }

@@ -101,3 +101,19 @@ export const getNodeMetrics = (clusterId: number) => {
 export const getClusterOverview = (clusterId: number) => {
   return get<{ code: number; data: ClusterOverview }>(`/clusters/${clusterId}/workloads/metrics/overview`)
 }
+
+type DashboardDetails = { deployments: DeploymentMetric[]; nodes: NodeMetric[] }
+export type DashboardMetrics = ClusterOverview & DashboardDetails
+
+// 旧后端会忽略 dashboard 参数。只补查缺少的明细，空数组也是有效结果。
+export async function getDashboardMetrics(clusterId: number): Promise<DashboardMetrics> {
+  const { data } = await get<{ code: number; data: ClusterOverview & Partial<DashboardDetails> }>(
+    `/clusters/${clusterId}/workloads/metrics/overview`,
+    { params: { dashboard: 1 } },
+  )
+  const [deployments, nodes] = await Promise.all([
+    data.deployments ?? getDeploymentMetrics(clusterId).then(res => res.data || []),
+    data.nodes ?? getNodeMetrics(clusterId).then(res => res.data || []),
+  ])
+  return { ...data, deployments, nodes }
+}

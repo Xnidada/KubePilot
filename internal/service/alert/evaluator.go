@@ -21,8 +21,10 @@ import (
 	"github.com/kubepilot/kubepilot/internal/pkg/netutil"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
 )
 
 const (
@@ -844,48 +846,103 @@ func (e *Evaluator) collectDeploymentSamples(ctx context.Context, client *k8s.Cl
 		return nil, fmt.Errorf("metrics-server unavailable: %w", err)
 	}
 
-	type agg struct {
-		cpuMilli int64
-		memMi    int64
-	}
-	byDeploy := map[string]*agg{}
+	return deploymentSamples(deploys.Items, podMetrics.Items, ns, deployName, metric), nil
+}
 
-	for _, d := range deploys.Items {
+// Index one required equality per
+// selector, preferring the label shared by the fewest Deployments. Always
+// verify the complete selector, including expressions, before counting a Pod.
+func deploymentSamples(deploys []appsv1.Deployment, pods []metricsv1beta1.PodMetrics, ns, deployName, metric string) []metricSample {
+	type pair struct{ key, value string }
+	type aggregate struct {
+		selector labels.Selector
+		total    int64
+	}
+	frequency := make(map[pair]int)
+	for i := range deploys {
+		d := &deploys[i]
+		if d.Spec.Selector == nil || (deployName != "" && d.Name != deployName) {
+			continue
+		}
+		for k, v := range d.Spec.Selector.MatchLabels {
+			frequency[pair{k, v}]++
+		}
+	}
+	byDeploy := make(map[string]*aggregate, len(deploys))
+	index := make(map[pair][]*aggregate, len(frequency))
+	var fallback []*aggregate
+	for i := range deploys {
+		d := &deploys[i]
 		if deployName != "" && d.Name != deployName {
 			continue
 		}
-		byDeploy[d.Name] = &agg{}
-		selector, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
-		if err != nil {
+		a := &aggregate{}
+		byDeploy[d.Name] = a
+		if d.Spec.Selector == nil {
 			continue
 		}
-		for _, pm := range podMetrics.Items {
-			if !selector.Matches(labels.Set(pm.Labels)) {
+		// The API server already validated these labels. Wrap the immutable
+		// match set instead of allocating requirements for each equality.
+		a.selector = labels.ValidatedSetSelector(d.Spec.Selector.MatchLabels)
+		if len(d.Spec.Selector.MatchExpressions) != 0 {
+			selector, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
+			if err != nil {
 				continue
 			}
-			for _, c := range pm.Containers {
-				byDeploy[d.Name].cpuMilli += c.Usage.Cpu().MilliValue()
-				byDeploy[d.Name].memMi += c.Usage.Memory().Value() / (1024 * 1024)
+			a.selector = selector
+		}
+		if len(d.Spec.Selector.MatchLabels) == 0 {
+			// Empty and expression-only selectors have no required equality.
+			fallback = append(fallback, a)
+			continue
+		}
+		var anchor pair
+		best := len(deploys) + 1
+		for k, v := range d.Spec.Selector.MatchLabels {
+			if n := frequency[pair{k, v}]; n < best {
+				anchor, best = pair{k, v}, n
+			}
+		}
+		index[anchor] = append(index[anchor], a)
+	}
+
+	for i := range pods {
+		pm := &pods[i]
+		var usage int64
+		computed := false
+		add := func(candidates []*aggregate) {
+			for _, a := range candidates {
+				if !a.selector.Matches(labels.Set(pm.Labels)) {
+					continue
+				}
+				if !computed {
+					for j := range pm.Containers {
+						resources := pm.Containers[j].Usage
+						switch metric {
+						case "cpu":
+							usage += resources.Cpu().MilliValue()
+						case "memory":
+							usage += resources.Memory().Value() / (1024 * 1024)
+						}
+					}
+					computed = true
+				}
+				a.total += usage
+			}
+		}
+		add(fallback)
+		if len(index) > 0 {
+			for k, v := range pm.Labels {
+				add(index[pair{k, v}])
 			}
 		}
 	}
 
 	samples := make([]metricSample, 0, len(byDeploy))
 	for name, a := range byDeploy {
-		var value float64
-		switch metric {
-		case "cpu":
-			value = float64(a.cpuMilli)
-		case "memory":
-			value = float64(a.memMi)
-		}
-		samples = append(samples, metricSample{
-			Namespace: ns,
-			Resource:  name,
-			Value:     value,
-		})
+		samples = append(samples, metricSample{Namespace: ns, Resource: name, Value: float64(a.total)})
 	}
-	return samples, nil
+	return samples
 }
 
 func (e *Evaluator) fire(ctx context.Context, rule *model.AlertRule, sample metricSample, state *model.AlertState, fingerprint string) {

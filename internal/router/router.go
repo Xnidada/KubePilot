@@ -556,7 +556,7 @@ func Setup(cfg *config.Config, cacheInstance cache.Cache, modReg *module.Registr
 	)
 
 	// Serve frontend static files
-	r.Static("/assets", "./web/assets")
+	serveAssets(r, "./web/assets")
 	r.StaticFile("/vite.svg", "./web/vite.svg")
 
 	// SPA fallback - serve index.html for all non-API routes

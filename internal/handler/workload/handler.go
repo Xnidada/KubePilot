@@ -1556,18 +1556,21 @@ func (h *Handler) ListNodes(c *gin.Context) {
 	}
 
 	type NodeInfo struct {
-		Name        string `json:"name"`
-		IP          string `json:"ip"`
-		Status      string `json:"status"`
-		Roles       string `json:"roles"`
-		CPUCapacity string `json:"cpu_capacity"`
-		MemCapacity string `json:"mem_capacity"`
-		OS          string `json:"os"`
-		Kernel      string `json:"kernel"`
-		ContainerRT string `json:"container_rt"`
-		KubeletVer  string `json:"kubelet_ver"`
+		Name           string `json:"name"`
+		IP             string `json:"ip"`
+		Status         string `json:"status"`
+		Roles          string `json:"roles"`
+		CPUCapacity    string `json:"cpu_capacity"`
+		MemCapacity    string `json:"mem_capacity"`
+		OS             string `json:"os"`
+		Kernel         string `json:"kernel"`
+		ContainerRT    string `json:"container_rt"`
+		KubeletVer     string `json:"kubelet_ver"`
+		GPUCapacity    string `json:"gpu_capacity,omitempty"`
+		GPUAllocatable string `json:"gpu_allocatable,omitempty"`
 	}
 
+	includeGPU := c.Query("include_gpu") == "1"
 	result := make([]NodeInfo, 0, len(nodes.Items))
 	for _, n := range nodes.Items {
 		ip := ""
@@ -1597,7 +1600,7 @@ func (h *Handler) ListNodes(c *gin.Context) {
 			roles = "<none>"
 		}
 
-		result = append(result, NodeInfo{
+		info := NodeInfo{
 			Name:        n.Name,
 			IP:          ip,
 			Status:      status,
@@ -1608,7 +1611,15 @@ func (h *Handler) ListNodes(c *gin.Context) {
 			Kernel:      n.Status.NodeInfo.KernelVersion,
 			ContainerRT: n.Status.NodeInfo.ContainerRuntimeVersion,
 			KubeletVer:  n.Status.NodeInfo.KubeletVersion,
-		})
+		}
+		if includeGPU {
+			// 无 GPU 也返回 "0"，便于前端区分旧版接口与普通节点。
+			capacity := n.Status.Capacity["nvidia.com/gpu"]
+			allocatable := n.Status.Allocatable["nvidia.com/gpu"]
+			info.GPUCapacity = capacity.String()
+			info.GPUAllocatable = allocatable.String()
+		}
+		result = append(result, info)
 	}
 
 	response.Success(c, result)

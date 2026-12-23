@@ -2,15 +2,16 @@ package workload
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"github.com/kubepilot/kubepilot/internal/k8s"
 	"github.com/kubepilot/kubepilot/internal/pkg/response"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
 )
 
@@ -138,7 +139,7 @@ func (h *Handler) GetDeploymentMetrics(c *gin.Context) {
 		return
 	}
 
-	ctx := context.Background()
+	ctx := c.Request.Context()
 
 	// 获取所有Deployments
 	deployments, err := client.Clientset.AppsV1().Deployments(namespace).List(ctx, metav1.ListOptions{})
@@ -147,125 +148,165 @@ func (h *Handler) GetDeploymentMetrics(c *gin.Context) {
 		return
 	}
 
-	// 获取所有ReplicaSets
-	allReplicaSets, err := client.Clientset.AppsV1().ReplicaSets(namespace).List(ctx, metav1.ListOptions{})
+	replicaSets, podMetrics, err := listDeploymentSources(ctx, client, namespace)
 	if err != nil {
 		response.InternalError(c, err.Error())
 		return
 	}
 
-	// 获取所有Pods的metrics
-	var podMetricsMap map[string]*metricsv1beta1.PodMetrics
-	if client.MetricsClient != nil {
-		podMetrics, err := client.MetricsClient.MetricsV1beta1().PodMetricses(namespace).List(ctx, metav1.ListOptions{})
-		if err == nil {
-			podMetricsMap = make(map[string]*metricsv1beta1.PodMetrics)
-			for _, pm := range podMetrics.Items {
-				podMetricsMap[pm.Name] = &pm
-			}
-		}
-	}
-
-	// 获取所有Pods
 	pods, err := client.Clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		response.InternalError(c, err.Error())
 		return
 	}
 
-	// 构建ReplicaSet名称到Deployment名称的映射
-	rsToDeploy := make(map[string]string)
-	for _, rs := range allReplicaSets.Items {
-		for _, ownerRef := range rs.OwnerReferences {
-			if ownerRef.Kind == "Deployment" {
-				rsToDeploy[rs.Name] = ownerRef.Name
-				break
-			}
+	response.Success(c, aggregateDeploymentMetrics(deployments.Items, replicaSets, pods.Items, podMetrics))
+}
+
+func listDeploymentSources(ctx context.Context, client *k8s.ClusterClient, namespace string) ([]appsv1.ReplicaSet, []metricsv1beta1.PodMetrics, error) {
+	sets, err := client.Clientset.AppsV1().ReplicaSets(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, nil, err
+	}
+	// Metrics Server 不可用时仍统计 Pod 数和资源配置。
+	var podMetrics []metricsv1beta1.PodMetrics
+	if client.MetricsClient != nil {
+		metrics, err := client.MetricsClient.MetricsV1beta1().PodMetricses(namespace).List(ctx, metav1.ListOptions{})
+		if err == nil {
+			podMetrics = metrics.Items
 		}
 	}
 
-	// 构建Pod名称到ReplicaSet名称的映射
-	podToRS := make(map[string]string)
-	for _, pod := range pods.Items {
-		for _, ownerRef := range pod.OwnerReferences {
-			if ownerRef.Kind == "ReplicaSet" {
-				podToRS[pod.Name] = ownerRef.Name
-				break
-			}
-		}
-	}
+	return sets.Items, podMetrics, nil
+}
 
-	// 构建Deployment指标
-	result := make([]DeploymentMetricInfo, 0)
-	for _, deploy := range deployments.Items {
-		deployMetric := DeploymentMetricInfo{
-			Name:      deploy.Name,
-			Namespace: deploy.Namespace,
-			Replicas:  int32(0),
-			Ready:     deploy.Status.ReadyReplicas,
-			Available: deploy.Status.AvailableReplicas,
-		}
+func aggregateDeploymentMetrics(deployments []appsv1.Deployment, replicaSets []appsv1.ReplicaSet, pods []corev1.Pod, podMetrics []metricsv1beta1.PodMetrics) []DeploymentMetricInfo {
+	// 结果按 Deployment 列表顺序固定位置。所有关联都带命名空间，避免跨命名空间同名资源串算。
+	result := make([]DeploymentMetricInfo, len(deployments))
+	byDeployment := make(map[types.NamespacedName]*DeploymentMetricInfo, len(deployments))
+	for i := range deployments {
+		deploy := &deployments[i]
+		metric := &result[i]
+		metric.Name = deploy.Name
+		metric.Namespace = deploy.Namespace
+		metric.Ready = deploy.Status.ReadyReplicas
+		metric.Available = deploy.Status.AvailableReplicas
 		if deploy.Spec.Replicas != nil {
-			deployMetric.Replicas = *deploy.Spec.Replicas
+			metric.Replicas = *deploy.Spec.Replicas
 		}
-
-		// 计算该Deployment下所有Pod的资源使用
-		var totalCPURequest, totalCPULimit, totalMemRequest, totalMemLimit int64
-		var totalCPUUsage, totalMemUsage int64
-		var podCount int
-
-		for _, pod := range pods.Items {
-			// 通过ReplicaSet检查Pod是否属于该Deployment
-			rsName, ok := podToRS[pod.Name]
-			if !ok {
-				continue
-			}
-			deployName, ok := rsToDeploy[rsName]
-			if !ok || deployName != deploy.Name {
-				continue
-			}
-
-			podCount++
-
-			// 计算requests/limits
-			for _, c := range pod.Spec.Containers {
-				totalCPURequest += c.Resources.Requests.Cpu().MilliValue()
-				totalCPULimit += c.Resources.Limits.Cpu().MilliValue()
-				totalMemRequest += c.Resources.Requests.Memory().Value() / (1024 * 1024)
-				totalMemLimit += c.Resources.Limits.Memory().Value() / (1024 * 1024)
-			}
-
-			// 计算实际使用
-			if podMetricsMap != nil {
-				if pm, ok := podMetricsMap[pod.Name]; ok {
-					for _, c := range pm.Containers {
-						totalCPUUsage += c.Usage.Cpu().MilliValue()
-						totalMemUsage += c.Usage.Memory().Value() / (1024 * 1024)
-					}
-				}
-			}
-		}
-
-		deployMetric.PodCount = podCount
-		deployMetric.CPURequestM = totalCPURequest
-		deployMetric.CPULimitM = totalCPULimit
-		deployMetric.MemoryRequestMi = totalMemRequest
-		deployMetric.MemoryLimitMi = totalMemLimit
-		deployMetric.CPUUsageM = totalCPUUsage
-		deployMetric.MemoryUsageMi = totalMemUsage
-
-		// 计算使用率
-		if totalCPURequest > 0 {
-			deployMetric.CPUUsagePercent = roundTo2(float64(totalCPUUsage) / float64(totalCPURequest) * 100)
-		}
-		if totalMemRequest > 0 {
-			deployMetric.MemoryUsagePercent = roundTo2(float64(totalMemUsage) / float64(totalMemRequest) * 100)
-		}
-
-		result = append(result, deployMetric)
+		byDeployment[types.NamespacedName{Namespace: deploy.Namespace, Name: deploy.Name}] = metric
 	}
 
-	response.Success(c, result)
+	// 同一个 Deployment 的新旧 ReplicaSet 指向同一条结果，每个 Pod 只处理一次。
+	byReplicaSet := make(map[types.NamespacedName]*DeploymentMetricInfo, len(replicaSets))
+	for i := range replicaSets {
+		rs := &replicaSets[i]
+		for _, owner := range rs.OwnerReferences {
+			if owner.Kind == "Deployment" {
+				metric := byDeployment[types.NamespacedName{Namespace: rs.Namespace, Name: owner.Name}]
+				if metric != nil {
+					byReplicaSet[types.NamespacedName{Namespace: rs.Namespace, Name: rs.Name}] = metric
+				}
+				break
+			}
+		}
+	}
+	if len(byReplicaSet) == 0 {
+		return result
+	}
+
+	usage := make(map[types.NamespacedName]*metricsv1beta1.PodMetrics, len(podMetrics))
+	for i := range podMetrics {
+		pm := &podMetrics[i]
+		usage[types.NamespacedName{Namespace: pm.Namespace, Name: pm.Name}] = pm
+	}
+	for i := range pods {
+		pod := &pods[i]
+		var metric *DeploymentMetricInfo
+		for _, owner := range pod.OwnerReferences {
+			if owner.Kind == "ReplicaSet" {
+				metric = byReplicaSet[types.NamespacedName{Namespace: pod.Namespace, Name: owner.Name}]
+				break
+			}
+		}
+		if metric == nil {
+			continue
+		}
+
+		metric.PodCount++
+		for j := range pod.Spec.Containers {
+			resources := &pod.Spec.Containers[j].Resources
+			metric.CPURequestM += resources.Requests.Cpu().MilliValue()
+			metric.CPULimitM += resources.Limits.Cpu().MilliValue()
+			metric.MemoryRequestMi += resources.Requests.Memory().Value() / (1024 * 1024)
+			metric.MemoryLimitMi += resources.Limits.Memory().Value() / (1024 * 1024)
+		}
+		if pm := usage[types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}]; pm != nil {
+			for j := range pm.Containers {
+				metric.CPUUsageM += pm.Containers[j].Usage.Cpu().MilliValue()
+				metric.MemoryUsageMi += pm.Containers[j].Usage.Memory().Value() / (1024 * 1024)
+			}
+		}
+	}
+
+	for i := range result {
+		metric := &result[i]
+		if metric.CPURequestM > 0 {
+			metric.CPUUsagePercent = roundTo2(float64(metric.CPUUsageM) / float64(metric.CPURequestM) * 100)
+		}
+		if metric.MemoryRequestMi > 0 {
+			metric.MemoryUsagePercent = roundTo2(float64(metric.MemoryUsageMi) / float64(metric.MemoryRequestMi) * 100)
+		}
+	}
+	return result
+}
+
+// podRequests 按容器换算 Mi 后再累加，保持节点、成本和概览的统计口径一致。
+type podRequests struct {
+	count    int
+	cpuM     int64
+	memoryMi int64
+}
+
+func (r *podRequests) add(pod *corev1.Pod) {
+	r.count++
+	for i := range pod.Spec.Containers {
+		requests := pod.Spec.Containers[i].Resources.Requests
+		if cpu, ok := requests[corev1.ResourceCPU]; ok {
+			r.cpuM += cpu.MilliValue()
+		}
+		if memory, ok := requests[corev1.ResourceMemory]; ok {
+			r.memoryMi += memory.Value() / (1024 * 1024)
+		}
+	}
+}
+
+// groupedPodRequests 只保留各组汇总数据。任意页失败时丢弃部分统计，由调用方回退到按组读取。
+func groupedPodRequests(ctx context.Context, client *k8s.ClusterClient, selector string, group func(*corev1.Pod) string) map[string]podRequests {
+	totals := make(map[string]podRequests)
+	pods := client.Clientset.CoreV1().Pods("")
+	opts := metav1.ListOptions{Limit: 500, FieldSelector: selector}
+	for ctx.Err() == nil {
+		page, err := pods.List(ctx, opts)
+		if err != nil {
+			return nil
+		}
+		for i := range page.Items {
+			pod := &page.Items[i]
+			key := group(pod)
+			if key == "" {
+				continue
+			}
+			r := totals[key]
+			r.add(pod)
+			totals[key] = r
+		}
+		if page.Continue == "" {
+			return totals
+		}
+		opts.Continue = page.Continue
+	}
+	return nil
 }
 
 // GetNodeMetrics 获取节点资源使用指标
@@ -282,81 +323,103 @@ func (h *Handler) GetNodeMetrics(c *gin.Context) {
 		return
 	}
 
-	ctx := context.Background()
-
-	// 获取节点信息
+	ctx := c.Request.Context()
 	nodes, err := client.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		response.InternalError(c, err.Error())
 		return
 	}
 
-	result := make([]NodeMetricInfo, 0)
-	for _, node := range nodes.Items {
-		nodeMetric := NodeMetricInfo{
-			Name: node.Name,
-			IP:   getNodeIP(node.Status.Addresses),
+	response.Success(c, collectNodeMetrics(ctx, client, nodes.Items))
+}
+
+func collectNodeMetrics(ctx context.Context, client *k8s.ClusterClient, nodes []corev1.Node) []NodeMetricInfo {
+	var requests map[string]podRequests
+	var metrics *metricsv1beta1.NodeMetricsList
+	if len(nodes) > 1 {
+		requests = groupedPodRequests(ctx, client, "", func(pod *corev1.Pod) string { return pod.Spec.NodeName })
+		metrics = listNodeUsage(ctx, client)
+	}
+	return nodeMetricDetails(ctx, client, nodes, requests, metrics)
+}
+
+func listNodeUsage(ctx context.Context, client *k8s.ClusterClient) *metricsv1beta1.NodeMetricsList {
+	if client.MetricsClient == nil || ctx.Err() != nil {
+		return nil
+	}
+	metrics, err := client.MetricsClient.MetricsV1beta1().NodeMetricses().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil
+	}
+	return metrics
+}
+
+func nodeMetricDetails(ctx context.Context, client *k8s.ClusterClient, nodes []corev1.Node, requests map[string]podRequests, metrics *metricsv1beta1.NodeMetricsList) []NodeMetricInfo {
+	result := make([]NodeMetricInfo, 0, len(nodes))
+	var usage map[string]corev1.ResourceList
+	if metrics != nil {
+		usage = make(map[string]corev1.ResourceList, len(metrics.Items))
+		for i := range metrics.Items {
+			usage[metrics.Items[i].Name] = metrics.Items[i].Usage
 		}
-
-		// 获取节点容量
-		cpuCapacity := node.Status.Capacity.Cpu().MilliValue()
-		memCapacity := node.Status.Capacity.Memory().Value() / (1024 * 1024)
-		podCapacity := node.Status.Capacity.Pods().Value()
-
-		nodeMetric.CPUCapacityM = cpuCapacity
-		nodeMetric.MemoryCapacityMi = memCapacity
-		nodeMetric.PodCapacity = int(podCapacity)
-
-		// 获取节点状态
-		for _, cond := range node.Status.Conditions {
-			if cond.Type == "Ready" {
-				nodeMetric.Ready = cond.Status == "True"
-			}
-		}
-
-		// 计算已分配的资源
-		pods, err := client.Clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{
-			FieldSelector: fmt.Sprintf("spec.nodeName=%s", node.Name),
-		})
-		if err == nil {
-			var cpuAllocated, memAllocated int64
-			for _, pod := range pods.Items {
-				for _, c := range pod.Spec.Containers {
-					cpuAllocated += c.Resources.Requests.Cpu().MilliValue()
-					memAllocated += c.Resources.Requests.Memory().Value() / (1024 * 1024)
-				}
-			}
-			nodeMetric.CPUAllocatedM = cpuAllocated
-			nodeMetric.MemoryAllocatedMi = memAllocated
-			nodeMetric.PodCount = len(pods.Items)
-
-			if cpuCapacity > 0 {
-				nodeMetric.CPUAllocatedPercent = roundTo2(float64(cpuAllocated) / float64(cpuCapacity) * 100)
-			}
-			if memCapacity > 0 {
-				nodeMetric.MemoryAllocatedPercent = roundTo2(float64(memAllocated) / float64(memCapacity) * 100)
-			}
-		}
-
-		// 尝试获取实际使用
-		if client.MetricsClient != nil {
-			nodeMetrics, err := client.MetricsClient.MetricsV1beta1().NodeMetricses().Get(ctx, node.Name, metav1.GetOptions{})
-			if err == nil {
-				nodeMetric.CPUUsageM = nodeMetrics.Usage.Cpu().MilliValue()
-				nodeMetric.MemoryUsageMi = nodeMetrics.Usage.Memory().Value() / (1024 * 1024)
-				if cpuCapacity > 0 {
-					nodeMetric.CPUUsagePercent = roundTo2(float64(nodeMetric.CPUUsageM) / float64(cpuCapacity) * 100)
-				}
-				if memCapacity > 0 {
-					nodeMetric.MemoryUsagePercent = roundTo2(float64(nodeMetric.MemoryUsageMi) / float64(memCapacity) * 100)
-				}
-			}
-		}
-
-		result = append(result, nodeMetric)
 	}
 
-	response.Success(c, result)
+	for i := range nodes {
+		if ctx.Err() != nil {
+			break
+		}
+		node := &nodes[i]
+		metric := NodeMetricInfo{
+			Name:             node.Name,
+			IP:               getNodeIP(node.Status.Addresses),
+			CPUCapacityM:     node.Status.Capacity.Cpu().MilliValue(),
+			MemoryCapacityMi: node.Status.Capacity.Memory().Value() / (1024 * 1024),
+			PodCapacity:      int(node.Status.Capacity.Pods().Value()),
+		}
+		for _, cond := range node.Status.Conditions {
+			if cond.Type == corev1.NodeReady {
+				metric.Ready = cond.Status == corev1.ConditionTrue
+			}
+		}
+
+		// 单节点及批量读取失败时保留原有查询方式，两类请求独立回退。
+		allocated := requests[node.Name]
+		if requests == nil {
+			pods, err := client.Clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{
+				FieldSelector: "spec.nodeName=" + node.Name,
+			})
+			if err == nil {
+				for j := range pods.Items {
+					allocated.add(&pods.Items[j])
+				}
+			}
+		}
+		metric.PodCount = allocated.count
+		metric.CPUAllocatedM = allocated.cpuM
+		metric.MemoryAllocatedMi = allocated.memoryMi
+
+		actual := usage[node.Name]
+		if usage == nil && client.MetricsClient != nil && ctx.Err() == nil {
+			nm, err := client.MetricsClient.MetricsV1beta1().NodeMetricses().Get(ctx, node.Name, metav1.GetOptions{})
+			if err == nil {
+				actual = nm.Usage
+			}
+		}
+		if actual != nil {
+			metric.CPUUsageM = actual.Cpu().MilliValue()
+			metric.MemoryUsageMi = actual.Memory().Value() / (1024 * 1024)
+		}
+		if metric.CPUCapacityM > 0 {
+			metric.CPUAllocatedPercent = roundTo2(float64(metric.CPUAllocatedM) / float64(metric.CPUCapacityM) * 100)
+			metric.CPUUsagePercent = roundTo2(float64(metric.CPUUsageM) / float64(metric.CPUCapacityM) * 100)
+		}
+		if metric.MemoryCapacityMi > 0 {
+			metric.MemoryAllocatedPercent = roundTo2(float64(metric.MemoryAllocatedMi) / float64(metric.MemoryCapacityMi) * 100)
+			metric.MemoryUsagePercent = roundTo2(float64(metric.MemoryUsageMi) / float64(metric.MemoryCapacityMi) * 100)
+		}
+		result = append(result, metric)
+	}
+	return result
 }
 
 // GetClusterOverview 获取集群资源概览
@@ -373,98 +436,99 @@ func (h *Handler) GetClusterOverview(c *gin.Context) {
 		return
 	}
 
-	ctx := context.Background()
-
-	// 获取节点信息
+	ctx := c.Request.Context()
 	nodes, err := client.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		response.InternalError(c, err.Error())
 		return
 	}
 
-	// 获取所有Pods
 	pods, err := client.Clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
 	if err != nil {
 		response.InternalError(c, err.Error())
 		return
 	}
 
-	// 获取Deployments
 	deployments, err := client.Clientset.AppsV1().Deployments("").List(ctx, metav1.ListOptions{})
 	if err != nil {
 		response.InternalError(c, err.Error())
 		return
 	}
 
-	// 计算集群资源
-	var totalCPUCapacity, totalMemCapacity int64
-	var totalCPUAllocated, totalMemAllocated int64
-	var totalCPUUsage, totalMemUsage int64
-
-	for _, node := range nodes.Items {
-		totalCPUCapacity += node.Status.Capacity.Cpu().MilliValue()
-		totalMemCapacity += node.Status.Capacity.Memory().Value() / (1024 * 1024)
+	nodeMetrics := listNodeUsage(ctx, client)
+	if c.Query("dashboard") != "1" {
+		response.Success(c, aggregateClusterOverview(nodes.Items, pods.Items, len(deployments.Items), nodeMetrics, nil))
+		return
 	}
 
-	for _, pod := range pods.Items {
-		for _, c := range pod.Spec.Containers {
-			totalCPUAllocated += c.Resources.Requests.Cpu().MilliValue()
-			totalMemAllocated += c.Resources.Requests.Memory().Value() / (1024 * 1024)
+	// 监控页在同一请求内复用概览已读取的资源，无需再次拉取节点、Pod 和 Deployment。
+	sets, podMetrics, err := listDeploymentSources(ctx, client, "")
+	if err != nil {
+		response.InternalError(c, err.Error())
+		return
+	}
+	byNode := make(map[string]podRequests, len(nodes.Items))
+	overview := aggregateClusterOverview(nodes.Items, pods.Items, len(deployments.Items), nodeMetrics, byNode)
+	response.Success(c, struct {
+		ClusterOverview
+		Deployments []DeploymentMetricInfo `json:"deployments"`
+		Nodes       []NodeMetricInfo       `json:"nodes"`
+	}{
+		ClusterOverview: overview,
+		Deployments:     aggregateDeploymentMetrics(deployments.Items, sets, pods.Items, podMetrics),
+		Nodes:           nodeMetricDetails(ctx, client, nodes.Items, byNode, nodeMetrics),
+	})
+}
+
+func aggregateClusterOverview(nodes []corev1.Node, pods []corev1.Pod, deploymentCount int, metrics *metricsv1beta1.NodeMetricsList, byNode map[string]podRequests) ClusterOverview {
+	overview := ClusterOverview{NodeCount: len(nodes), DeploymentCount: deploymentCount, PodCount: len(pods)}
+	for i := range nodes {
+		capacity := nodes[i].Status.Capacity
+		overview.CPUCapacityM += capacity.Cpu().MilliValue()
+		overview.MemoryCapacityMi += capacity.Memory().Value() / (1024 * 1024)
+	}
+
+	for i := range pods {
+		pod := &pods[i]
+		var allocated podRequests
+		allocated.add(pod)
+		overview.CPUAllocatedM += allocated.cpuM
+		overview.MemoryAllocatedMi += allocated.memoryMi
+		if name := pod.Spec.NodeName; byNode != nil && name != "" {
+			total := byNode[name]
+			total.count++
+			total.cpuM += allocated.cpuM
+			total.memoryMi += allocated.memoryMi
+			byNode[name] = total
 		}
-	}
-
-	// 尝试获取实际使用
-	if client.MetricsClient != nil {
-		nodeMetrics, err := client.MetricsClient.MetricsV1beta1().NodeMetricses().List(ctx, metav1.ListOptions{})
-		if err == nil {
-			for _, nm := range nodeMetrics.Items {
-				totalCPUUsage += nm.Usage.Cpu().MilliValue()
-				totalMemUsage += nm.Usage.Memory().Value() / (1024 * 1024)
-			}
-		}
-	}
-
-	// 统计Pod状态
-	var running, pending, succeeded, failed int
-	for _, pod := range pods.Items {
 		switch pod.Status.Phase {
-		case "Running":
-			running++
-		case "Pending":
-			pending++
-		case "Succeeded":
-			succeeded++
-		case "Failed":
-			failed++
+		case corev1.PodRunning:
+			overview.PodRunning++
+		case corev1.PodPending:
+			overview.PodPending++
+		case corev1.PodSucceeded:
+			overview.PodSucceeded++
+		case corev1.PodFailed:
+			overview.PodFailed++
 		}
 	}
 
-	overview := ClusterOverview{
-		NodeCount:        len(nodes.Items),
-		DeploymentCount:  len(deployments.Items),
-		PodCount:         len(pods.Items),
-		PodRunning:       running,
-		PodPending:       pending,
-		PodSucceeded:     succeeded,
-		PodFailed:        failed,
-		CPUCapacityM:     totalCPUCapacity,
-		MemoryCapacityMi: totalMemCapacity,
-		CPUAllocatedM:    totalCPUAllocated,
-		MemoryAllocatedMi: totalMemAllocated,
-		CPUUsageM:        totalCPUUsage,
-		MemoryUsageMi:    totalMemUsage,
+	if metrics != nil {
+		for i := range metrics.Items {
+			usage := metrics.Items[i].Usage
+			overview.CPUUsageM += usage.Cpu().MilliValue()
+			overview.MemoryUsageMi += usage.Memory().Value() / (1024 * 1024)
+		}
 	}
-
-	if totalCPUCapacity > 0 {
-		overview.CPUAllocatedPercent = roundTo2(float64(totalCPUAllocated) / float64(totalCPUCapacity) * 100)
-		overview.CPUUsagePercent = roundTo2(float64(totalCPUUsage) / float64(totalCPUCapacity) * 100)
+	if overview.CPUCapacityM > 0 {
+		overview.CPUAllocatedPercent = roundTo2(float64(overview.CPUAllocatedM) / float64(overview.CPUCapacityM) * 100)
+		overview.CPUUsagePercent = roundTo2(float64(overview.CPUUsageM) / float64(overview.CPUCapacityM) * 100)
 	}
-	if totalMemCapacity > 0 {
-		overview.MemoryAllocatedPercent = roundTo2(float64(totalMemAllocated) / float64(totalMemCapacity) * 100)
-		overview.MemoryUsagePercent = roundTo2(float64(totalMemUsage) / float64(totalMemCapacity) * 100)
+	if overview.MemoryCapacityMi > 0 {
+		overview.MemoryAllocatedPercent = roundTo2(float64(overview.MemoryAllocatedMi) / float64(overview.MemoryCapacityMi) * 100)
+		overview.MemoryUsagePercent = roundTo2(float64(overview.MemoryUsageMi) / float64(overview.MemoryCapacityMi) * 100)
 	}
-
-	response.Success(c, overview)
+	return overview
 }
 
 // 辅助函数

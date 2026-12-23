@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useCallback } from 'react'
+import { Suspense, useEffect, useMemo, useState, useCallback } from 'react'
 import { Outlet, useNavigate, useLocation } from 'react-router-dom'
 import { Layout, Menu, Avatar, Dropdown, Space, Button, theme, Tooltip, Badge } from 'antd'
 import {
@@ -583,7 +583,9 @@ const MainLayout: React.FC = () => {
             minHeight: 280,
           }}
         >
-          <Outlet />
+          <Suspense fallback={<div role="status">正在加载页面…</div>}>
+            <Outlet />
+          </Suspense>
         </Content>
       </Layout>
     </Layout>

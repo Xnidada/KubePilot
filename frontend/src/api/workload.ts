@@ -70,6 +70,8 @@ export interface Node {
   roles: string
   cpu_capacity: string
   mem_capacity: string
+  gpu_capacity?: string
+  gpu_allocatable?: string
   os: string
   kernel: string
   container_rt: string
@@ -364,8 +366,46 @@ export const deleteService = (clusterId: number, namespace: string, name: string
 }
 
 // Nodes
-export const getNodes = (clusterId: number) => {
-  return get<{ code: number; data: Node[] }>(`/clusters/${clusterId}/workloads/nodes`)
+export const getNodes = (clusterId: number, includeGPU = false) => {
+  return get<{ code: number; data: Node[] }>(
+    `/clusters/${clusterId}/workloads/nodes`,
+    includeGPU ? { params: { include_gpu: 1 } } : undefined,
+  )
+}
+
+export interface GPUInfo {
+  node: string
+  gpu_type: string
+  total: number
+  allocated: number
+  free: number
+}
+
+export async function getGPUInfo(clusterId: number): Promise<GPUInfo[]> {
+  const { data } = await getNodes(clusterId, true)
+  const gpus: GPUInfo[] = []
+  const gpuType = 'nvidia.com/gpu'
+  for (const node of data || []) {
+    let { gpu_capacity: capacity, gpu_allocatable: allocatable } = node
+    // 兼容不支持 include_gpu 的旧服务。新版列表对无 GPU 节点也明确返回 0。
+    if (capacity === undefined && allocatable === undefined) {
+      try {
+        const detail = await get<{ data: { capacity?: Record<string, string>; allocatable?: Record<string, string> } }>(
+          `/clusters/${clusterId}/workloads/nodes/${node.name}`,
+        )
+        capacity = detail.data?.capacity?.[gpuType]
+        allocatable = detail.data?.allocatable?.[gpuType]
+      } catch {
+        continue
+      }
+    }
+    const total = parseInt(capacity || '0')
+    const free = parseInt(allocatable || '0')
+    if (total > 0) {
+      gpus.push({ node: node.name, gpu_type: gpuType, total, allocated: total - free, free })
+    }
+  }
+  return gpus
 }
 
 // Namespaces

@@ -4,7 +4,7 @@ import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter'
 import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism'
 import { CopyOutlined, CheckOutlined } from '@ant-design/icons'
 import { Button, message } from 'antd'
-import { useState } from 'react'
+import { memo, useState } from 'react'
 
 interface MarkdownRendererProps {
   content: string
@@ -156,4 +156,4 @@ const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content }) => {
   )
 }
 
-export default MarkdownRenderer
+export default memo(MarkdownRenderer)

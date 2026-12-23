@@ -28,10 +28,11 @@ type ClusterClient struct {
 }
 
 type ClientManager struct {
-	mu         sync.RWMutex
-	clients    map[uint]*ClusterClient
-	defaults   *rest.Config
-	db         interface{ QueryClusterKubeconfig(uint) (string, error) }
+	mu       sync.RWMutex
+	clients  map[uint]*ClusterClient
+	loading  map[uint]chan struct{}
+	defaults *rest.Config
+	db       interface{ QueryClusterKubeconfig(uint) (string, error) }
 }
 
 var Manager *ClientManager
@@ -39,6 +40,7 @@ var Manager *ClientManager
 func InitClientManager(qps float32, burst int, db interface{ QueryClusterKubeconfig(uint) (string, error) }) {
 	Manager = &ClientManager{
 		clients: make(map[uint]*ClusterClient),
+		loading: make(map[uint]chan struct{}),
 		defaults: &rest.Config{
 			QPS:   qps,
 			Burst: burst,
@@ -48,37 +50,69 @@ func InitClientManager(qps float32, burst int, db interface{ QueryClusterKubecon
 }
 
 func (cm *ClientManager) GetClient(clusterID uint) (*ClusterClient, error) {
-	cm.mu.RLock()
-	client, exists := cm.clients[clusterID]
-	cm.mu.RUnlock()
-
-	if exists {
+	cm.mu.Lock()
+	if client := cm.clients[clusterID]; client != nil {
 		client.LastUsed = time.Now()
+		cm.mu.Unlock()
 		return client, nil
 	}
 
-	// 尝试自动连接
-	if cm.db != nil {
-		kubeconfig, err := cm.db.QueryClusterKubeconfig(clusterID)
-		if err == nil && kubeconfig != "" {
-			if regErr := cm.RegisterClient(clusterID, []byte(kubeconfig), "default"); regErr == nil {
-				cm.mu.RLock()
-				client = cm.clients[clusterID]
-				cm.mu.RUnlock()
-				if client != nil {
-					return client, nil
-				}
-			}
-		}
+	// A page may issue several requests for the same cold cluster. Only one
+	// reads the configuration and constructs clients. Other clusters never wait.
+	if ready := cm.loading[clusterID]; ready != nil {
+		cm.mu.Unlock()
+		<-ready
+		cm.mu.Lock()
+	} else if cm.db != nil {
+		ready := make(chan struct{})
+		cm.loading[clusterID] = ready
+		cm.mu.Unlock()
+		cm.loadClient(clusterID, ready)
+		cm.mu.Lock()
 	}
-
+	client := cm.clients[clusterID]
+	cm.mu.Unlock()
+	if client != nil {
+		return client, nil
+	}
 	return nil, fmt.Errorf("cluster %d not connected. Please check cluster health", clusterID)
 }
 
+func (cm *ClientManager) loadClient(clusterID uint, ready chan struct{}) {
+	var client *ClusterClient
+	defer func() {
+		cm.mu.Lock()
+		defer cm.mu.Unlock()
+		// RegisterClient or RemoveClient may have invalidated this load.
+		if cm.loading[clusterID] == ready {
+			delete(cm.loading, clusterID)
+			if client != nil {
+				cm.clients[clusterID] = client
+			}
+		}
+		close(ready)
+	}()
+	if config, err := cm.db.QueryClusterKubeconfig(clusterID); err == nil && config != "" {
+		client, _ = cm.buildClient([]byte(config), "default")
+	}
+}
+
 func (cm *ClientManager) RegisterClient(clusterID uint, kubeconfig []byte, namespace string) error {
+	client, err := cm.buildClient(kubeconfig, namespace)
+	if err != nil {
+		return err
+	}
+	cm.mu.Lock()
+	delete(cm.loading, clusterID)
+	cm.clients[clusterID] = client
+	cm.mu.Unlock()
+	return nil
+}
+
+func (cm *ClientManager) buildClient(kubeconfig []byte, namespace string) (*ClusterClient, error) {
 	config, err := clientcmd.RESTConfigFromKubeConfig(kubeconfig)
 	if err != nil {
-		return fmt.Errorf("failed to parse kubeconfig: %w", err)
+		return nil, fmt.Errorf("failed to parse kubeconfig: %w", err)
 	}
 
 	config.QPS = cm.defaults.QPS
@@ -86,7 +120,7 @@ func (cm *ClientManager) RegisterClient(clusterID uint, kubeconfig []byte, names
 
 	clientset, err := kubernetes.NewForConfig(config)
 	if err != nil {
-		return fmt.Errorf("failed to create clientset: %w", err)
+		return nil, fmt.Errorf("failed to create clientset: %w", err)
 	}
 
 	metricsClient, err := metricsv.NewForConfig(config)
@@ -96,27 +130,22 @@ func (cm *ClientManager) RegisterClient(clusterID uint, kubeconfig []byte, names
 
 	discoveryClient, err := discovery.NewDiscoveryClientForConfig(config)
 	if err != nil {
-		return fmt.Errorf("failed to create discovery client: %w", err)
+		return nil, fmt.Errorf("failed to create discovery client: %w", err)
 	}
 
-	client := &ClusterClient{
+	return &ClusterClient{
 		Clientset:     clientset,
 		MetricsClient: metricsClient,
 		Discovery:     discoveryClient,
 		Config:        config,
 		Namespace:     namespace,
 		LastUsed:      time.Now(),
-	}
-
-	cm.mu.Lock()
-	cm.clients[clusterID] = client
-	cm.mu.Unlock()
-
-	return nil
+	}, nil
 }
 
 func (cm *ClientManager) RemoveClient(clusterID uint) {
 	cm.mu.Lock()
+	delete(cm.loading, clusterID)
 	delete(cm.clients, clusterID)
 	cm.mu.Unlock()
 }

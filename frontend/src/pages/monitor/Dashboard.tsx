@@ -6,26 +6,28 @@ import {
   AppstoreOutlined,
   DashboardOutlined,
 } from '@ant-design/icons'
-import * as echarts from 'echarts'
+import * as echarts from 'echarts/core'
+import { BarChart, GaugeChart, PieChart } from 'echarts/charts'
+import { GridComponent, LegendComponent, TitleComponent, TooltipComponent } from 'echarts/components'
+import { LabelLayout } from 'echarts/features'
+import { CanvasRenderer } from 'echarts/renderers'
 import type { ColumnsType } from 'antd/es/table'
 import { getClusterList, Cluster } from '../../api/cluster'
-import {
-  getClusterOverview,
-  getDeploymentMetrics,
-  getNodeMetrics,
-  ClusterOverview,
-  DeploymentMetric,
-  NodeMetric,
-} from '../../api/metrics'
+import { getDashboardMetrics, DashboardMetrics, DeploymentMetric, NodeMetric } from '../../api/metrics'
+
+echarts.use([
+  BarChart, GaugeChart, PieChart, GridComponent, LegendComponent,
+  TitleComponent, TooltipComponent, LabelLayout, CanvasRenderer,
+])
 
 const { Title, Text } = Typography
 
 const MonitorDashboard: React.FC = () => {
   const [clusters, setClusters] = useState<Cluster[]>([])
   const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [overview, setOverview] = useState<ClusterOverview | null>(null)
-  const [deployMetrics, setDeployMetrics] = useState<DeploymentMetric[]>([])
-  const [nodeMetrics, setNodeMetrics] = useState<NodeMetric[]>([])
+  const [overview, setOverview] = useState<DashboardMetrics | null>(null)
+  const deployMetrics = overview?.deployments ?? []
+  const nodeMetrics = overview?.nodes ?? []
 
   const cpuChartRef = useRef<HTMLDivElement>(null)
   const memChartRef = useRef<HTMLDivElement>(null)
@@ -38,7 +40,14 @@ const MonitorDashboard: React.FC = () => {
   const deployChartInstance = useRef<echarts.ECharts | null>(null)
 
   useEffect(() => {
-    fetchClusters()
+    let active = true
+    getClusterList(1, 100).then(({ data }) => {
+      if (!active) return
+      setClusters(data || [])
+      if (data?.length) setSelectedCluster(data[0].id)
+    }).catch(error => {
+      if (active) console.error('Failed to fetch clusters:', error)
+    })
 
     // 窗口大小调整时重新渲染图表
     const handleResize = () => {
@@ -50,6 +59,7 @@ const MonitorDashboard: React.FC = () => {
     window.addEventListener('resize', handleResize)
 
     return () => {
+      active = false
       window.removeEventListener('resize', handleResize)
       // 清理图表实例
       cpuChartInstance.current?.dispose()
@@ -60,46 +70,21 @@ const MonitorDashboard: React.FC = () => {
   }, [])
 
   useEffect(() => {
-    if (selectedCluster) {
-      fetchMetrics()
-    }
+    if (!selectedCluster) return
+    let active = true
+    getDashboardMetrics(selectedCluster).then(data => {
+      if (active) setOverview(data)
+    }).catch(error => {
+      if (active) console.error('Failed to fetch metrics:', error)
+    })
+    return () => { active = false }
   }, [selectedCluster])
 
   useEffect(() => {
-    if (overview) {
-      // 延迟渲染图表，确保DOM已准备好
-      setTimeout(() => {
-        renderCharts()
-      }, 100)
-    }
-  }, [overview, deployMetrics, nodeMetrics])
-
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data && res.data.length > 0) {
-        setSelectedCluster(res.data[0].id)
-      }
-    } catch (error) {
-      console.error('Failed to fetch clusters:', error)
-    }
-  }
-
-  const fetchMetrics = async () => {
-    try {
-      const [overviewRes, deployRes, nodeRes] = await Promise.all([
-        getClusterOverview(selectedCluster),
-        getDeploymentMetrics(selectedCluster),
-        getNodeMetrics(selectedCluster),
-      ])
-      setOverview(overviewRes.data)
-      setDeployMetrics(deployRes.data || [])
-      setNodeMetrics(nodeRes.data || [])
-    } catch (error) {
-      console.error('Failed to fetch metrics:', error)
-    }
-  }
+    if (!overview) return
+    const frame = requestAnimationFrame(renderCharts)
+    return () => cancelAnimationFrame(frame)
+  }, [overview])
 
   const renderCharts = () => {
     if (!overview) return
@@ -216,6 +201,10 @@ const MonitorDashboard: React.FC = () => {
     }
 
     // Deployment 资源使用图表
+    if (deployChartInstance.current && deployChartInstance.current.getDom() !== deployChartRef.current) {
+      deployChartInstance.current.dispose()
+      deployChartInstance.current = null
+    }
     if (deployChartRef.current && deployMetrics.length > 0) {
       if (!deployChartInstance.current) {
         deployChartInstance.current = echarts.init(deployChartRef.current)

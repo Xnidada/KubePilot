@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import {
   Card, Button, Space, Typography, Select, message, Checkbox, Alert, Table, Row, Col, Tag, Tooltip
 } from 'antd'
@@ -28,10 +28,15 @@ const EnvClone: React.FC = () => {
   const [resources, setResources] = useState<ResourceItem[]>([])
   const [loading, setLoading] = useState(false)
   const [cloning, setCloning] = useState(false)
+  const requestID = useRef(0)
 
   useEffect(() => { fetchClusters() }, [])
   useEffect(() => { if (selectedCluster) fetchNamespaces() }, [selectedCluster])
-  useEffect(() => { if (selectedCluster && sourceNamespace) fetchResources() }, [selectedCluster, sourceNamespace, targetNamespace])
+  useEffect(() => {
+    if (selectedCluster && sourceNamespace) fetchResources()
+    else setLoading(false)
+    return () => { requestID.current++ }
+  }, [selectedCluster, sourceNamespace, targetNamespace])
 
   const fetchClusters = async () => {
     try {
@@ -49,80 +54,57 @@ const EnvClone: React.FC = () => {
   }
 
   const fetchResources = async () => {
+    const id = ++requestID.current
     setLoading(true)
     try {
-      const items: ResourceItem[] = []
-      const targetNames = new Set<string>()
-
-      // 先获取目标命名空间的资源
-      if (targetNamespace) {
-        try {
-          const targetDeploys = await getDeployments(selectedCluster, targetNamespace)
-          for (const d of (targetDeploys.data || [])) {
-            targetNames.add(`Deployment/${d.name}`)
-          }
-        } catch (e) {}
-
-        try {
-          const targetSvcs = await getServices(selectedCluster, targetNamespace)
-          for (const s of (targetSvcs.data || [])) {
-            targetNames.add(`Service/${s.name}`)
-          }
-        } catch (e) {}
+      // 四项互不依赖。单个列表读取失败时仍显示其他可读资源。
+      const read = async (ns: string) => {
+        const [deploys, services] = await Promise.allSettled([
+          getDeployments(selectedCluster, ns),
+          getServices(selectedCluster, ns),
+        ])
+        return [
+          ...(deploys.status === 'fulfilled' ? deploys.value.data || [] : []).map(d => ({ kind: 'Deployment', name: d.name, namespace: d.namespace })),
+          ...(services.status === 'fulfilled' ? services.value.data || [] : []).map(s => ({ kind: 'Service', name: s.name, namespace: s.namespace })),
+        ]
       }
-
-      // 获取源命名空间的资源
-      try {
-        const deploys = await getDeployments(selectedCluster, sourceNamespace)
-        for (const d of (deploys.data || [])) {
-          const exists = targetNames.has(`Deployment/${d.name}`)
-          items.push({
-            key: `Deployment/${d.namespace}/${d.name}`,
-            kind: 'Deployment',
-            name: d.name,
-            namespace: d.namespace,
-            selected: !exists,  // 已存在的默认不选
-            existsInTarget: exists,
-          })
+      const source = read(sourceNamespace)
+      const target = targetNamespace === sourceNamespace ? source : targetNamespace ? read(targetNamespace) : []
+      const [resources, existing] = await Promise.all([source, target])
+      if (id !== requestID.current) return
+      const names = new Set(existing.map(item => `${item.kind}/${item.name}`))
+      setResources(resources.map(item => {
+        const existsInTarget = names.has(`${item.kind}/${item.name}`)
+        return {
+          ...item,
+          key: `${item.kind}/${item.namespace}/${item.name}`,
+          selected: !existsInTarget,
+          existsInTarget,
         }
-      } catch (e) {}
-
-      try {
-        const svcs = await getServices(selectedCluster, sourceNamespace)
-        for (const s of (svcs.data || [])) {
-          const exists = targetNames.has(`Service/${s.name}`)
-          items.push({
-            key: `Service/${s.namespace}/${s.name}`,
-            kind: 'Service',
-            name: s.name,
-            namespace: s.namespace,
-            selected: !exists,
-            existsInTarget: exists,
-          })
-        }
-      } catch (e) {}
-
-      setResources(items)
+      }))
     } catch (e) { console.error(e) }
-    finally { setLoading(false) }
+    finally { if (id === requestID.current) setLoading(false) }
   }
-
   const handleToggleResource = (key: string) => {
     setResources(prev => prev.map(r =>
       r.key === key ? { ...r, selected: !r.selected } : r
     ))
   }
 
+  let selectedCount = 0
+  let duplicateCount = 0
+  for (const resource of resources) {
+    if (resource.selected) selectedCount++
+    if (resource.existsInTarget) duplicateCount++
+  }
+  const selectableCount = resources.length - duplicateCount
+  const allSelected = selectedCount === selectableCount
+
   const handleSelectAll = () => {
-    const selectable = resources.filter(r => !r.existsInTarget)
-    const allSelected = selectable.every(r => r.selected)
     setResources(prev => prev.map(r =>
       r.existsInTarget ? r : { ...r, selected: !allSelected }
     ))
   }
-
-  const selectedCount = resources.filter(r => r.selected).length
-  const duplicateCount = resources.filter(r => r.existsInTarget).length
 
   const handleClone = async () => {
     if (!sourceNamespace || !targetNamespace) {
@@ -164,8 +146,8 @@ const EnvClone: React.FC = () => {
     {
       title: (
         <Checkbox
-          checked={resources.filter(r => !r.existsInTarget).length > 0 && resources.filter(r => !r.existsInTarget).every(r => r.selected)}
-          indeterminate={selectedCount > 0 && selectedCount < resources.filter(r => !r.existsInTarget).length}
+          checked={selectableCount > 0 && allSelected}
+          indeterminate={selectedCount > 0 && selectedCount < selectableCount}
           onChange={handleSelectAll}
         />
       ),
@@ -279,7 +261,7 @@ const EnvClone: React.FC = () => {
             extra={
               <Space>
                 <Button size="small" icon={<CheckSquareOutlined />} onClick={handleSelectAll}>
-                  {resources.filter(r => !r.existsInTarget).every(r => r.selected) ? '取消全选' : '全选可克隆'}
+                  {allSelected ? '取消全选' : '全选可克隆'}
                 </Button>
                 <Button size="small" icon={<ReloadOutlined />} onClick={fetchResources}>刷新</Button>
               </Space>

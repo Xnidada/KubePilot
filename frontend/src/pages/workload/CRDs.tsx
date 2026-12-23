@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Card, Table, Tag, Button, Space, Typography, Select, Input, Spin, Collapse, Badge, Row, Col, Statistic, Modal, message, Popconfirm
 } from 'antd'
@@ -9,22 +9,9 @@ import {
 import type { ColumnsType } from 'antd/es/table'
 import { getClusterList, Cluster } from '../../api/cluster'
 import { get, post, put, del } from '../../api/request'
+import { CRDResource, filterCRDGroups, groupCRDs } from './crdGroups'
 
 const { Title, Text } = Typography
-
-interface CRDResource {
-  group: string
-  version: string
-  kind: string
-  name: string
-  namespaced: boolean
-  verbs: string[]
-}
-
-interface CRDGroup {
-  group: string
-  resources: CRDResource[]
-}
 
 const CRDManagement: React.FC = () => {
   const [crds, setCrds] = useState<CRDResource[]>([])
@@ -70,7 +57,7 @@ const CRDManagement: React.FC = () => {
     finally { setLoading(false) }
   }
 
-  const fetchCustomResources = async (crd: CRDResource) => {
+  const fetchCustomResources = useCallback(async (crd: CRDResource) => {
     setResourceLoading(true)
     setSelectedCRD(crd)
     setResourceListVisible(true)
@@ -85,7 +72,7 @@ const CRDManagement: React.FC = () => {
     } finally {
       setResourceLoading(false)
     }
-  }
+  }, [selectedCluster])
 
   const handleCreate = async () => {
     if (!selectedCRD || !jsonInput) return
@@ -140,28 +127,9 @@ const CRDManagement: React.FC = () => {
     }
   }
 
-  // 按 group 分组
-  const groupedCRDs: CRDGroup[] = crds.reduce((acc, crd) => {
-    const group = crd.group || 'core'
-    let existing = acc.find(g => g.group === group)
-    if (!existing) {
-      existing = { group, resources: [] }
-      acc.push(existing)
-    }
-    existing.resources.push(crd)
-    return acc
-  }, [] as CRDGroup[])
-
-  const filteredGroups = groupedCRDs.filter(group => {
-    if (!searchText) return true
-    if (group.group.toLowerCase().includes(searchText.toLowerCase())) return true
-    return group.resources.some(r =>
-      r.kind.toLowerCase().includes(searchText.toLowerCase()) ||
-      r.name.toLowerCase().includes(searchText.toLowerCase())
-    )
-  })
-
-  const crdColumns: ColumnsType<CRDResource> = [
+  const { groups, clusterScopedCount } = useMemo(() => groupCRDs(crds), [crds])
+  const filteredGroups = useMemo(() => filterCRDGroups(groups, searchText), [groups, searchText])
+  const crdColumns = useMemo<ColumnsType<CRDResource>>(() => [
     { title: 'Kind', dataIndex: 'kind', key: 'kind', render: (v) => <Tag color="blue">{v}</Tag> },
     { title: 'Name', dataIndex: 'name', key: 'name' },
     { title: 'Version', dataIndex: 'version', key: 'version' },
@@ -176,7 +144,27 @@ const CRDManagement: React.FC = () => {
         </Space>
       ),
     },
-  ]
+  ], [fetchCustomResources])
+
+  const groupItems = useMemo(() => filteredGroups.map(group => ({
+    key: group.group,
+    label: (
+      <Space>
+        <FolderOutlined />
+        <Text strong>{group.group || 'core'}</Text>
+        <Badge count={group.resources.length} style={{ backgroundColor: '#1890ff' }} />
+      </Space>
+    ),
+    children: (
+      <Table
+        columns={crdColumns}
+        dataSource={group.resources}
+        rowKey={(r) => `${r.group}/${r.kind}`}
+        pagination={false}
+        size="small"
+      />
+    ),
+  })), [filteredGroups, crdColumns])
 
   const resourceColumns: ColumnsType<any> = [
     {
@@ -256,12 +244,12 @@ const CRDManagement: React.FC = () => {
         </Col>
         <Col span={8}>
           <Card>
-            <Statistic title="API 组数" value={groupedCRDs.length} prefix={<FolderOutlined />} />
+            <Statistic title="API 组数" value={groups.length} prefix={<FolderOutlined />} />
           </Card>
         </Col>
         <Col span={8}>
           <Card>
-            <Statistic title="集群范围资源" value={crds.filter(c => !c.namespaced).length} prefix={<CloudServerOutlined />} />
+            <Statistic title="集群范围资源" value={clusterScopedCount} prefix={<CloudServerOutlined />} />
           </Card>
         </Col>
       </Row>
@@ -274,25 +262,7 @@ const CRDManagement: React.FC = () => {
         <Collapse
           activeKey={expandedGroups}
           onChange={(keys) => setExpandedGroups(keys as string[])}
-          items={filteredGroups.map(group => ({
-            key: group.group,
-            label: (
-              <Space>
-                <FolderOutlined />
-                <Text strong>{group.group || 'core'}</Text>
-                <Badge count={group.resources.length} style={{ backgroundColor: '#1890ff' }} />
-              </Space>
-            ),
-            children: (
-              <Table
-                columns={crdColumns}
-                dataSource={group.resources}
-                rowKey={(r) => `${r.group}/${r.kind}`}
-                pagination={false}
-                size="small"
-              />
-            ),
-          }))}
+          items={groupItems}
         />
       )}
 

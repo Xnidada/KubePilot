@@ -39,14 +39,29 @@ func (h *Handler) ListQueues(c *gin.Context) {
 		response.InternalError(c, err.Error())
 		return
 	}
+	if len(queues) == 0 {
+		response.Success(c, []gin.H{})
+		return
+	}
 
 	// 统计每个队列的任务数
+	type taskCounts struct {
+		QueueID uint
+		Running int64
+		Pending int64
+	}
+	var counts []taskCounts
+	h.db.Model(&model.Task{}).
+		Select(`queue_id, COUNT(*) FILTER (WHERE status = 'running') AS running,
+			COUNT(*) FILTER (WHERE status IN ('pending', 'queued')) AS pending`).
+		Where("status IN ?", []string{"running", "pending", "queued"}).
+		Group("queue_id").Scan(&counts)
+	byQueue := make(map[uint]taskCounts, len(counts))
+	for _, row := range counts {
+		byQueue[row.QueueID] = row
+	}
 	result := make([]gin.H, 0, len(queues))
 	for _, q := range queues {
-		var runningCount, pendingCount int64
-		h.db.Model(&model.Task{}).Where("queue_id = ? AND status = ?", q.ID, "running").Count(&runningCount)
-		h.db.Model(&model.Task{}).Where("queue_id = ? AND status IN (?)", q.ID, []string{"pending", "queued"}).Count(&pendingCount)
-
 		result = append(result, gin.H{
 			"id":            q.ID,
 			"name":          q.Name,
@@ -61,8 +76,8 @@ func (h *Handler) ListQueues(c *gin.Context) {
 			"policy":        q.Policy,
 			"preemption":    q.Preemption,
 			"status":        q.Status,
-			"running_tasks": runningCount,
-			"pending_tasks": pendingCount,
+			"running_tasks": byQueue[q.ID].Running,
+			"pending_tasks": byQueue[q.ID].Pending,
 			"created_at":    q.CreatedAt,
 		})
 	}

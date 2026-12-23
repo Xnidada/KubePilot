@@ -1,6 +1,7 @@
 package aiops
 
 import (
+	"slices"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -113,22 +114,37 @@ func (h *Handler) ListConversations(c *gin.Context) {
 
 	uid := userID.(uint)
 	result := make([]ConversationInfo, 0, len(conversations))
+	ids := make([]uint, 0, len(conversations))
+	index := make(map[uint]int, len(conversations))
 	for _, conv := range conversations {
-		var count int64
-		h.db.Model(&model.ChatMessage{}).Where("conversation_id = ?", conv.ID).Count(&count)
-
+		ids = append(ids, conv.ID)
+		index[conv.ID] = len(result)
 		result = append(result, ConversationInfo{
-			ID:           conv.ID,
-			Title:        conv.Title,
-			ClusterID:    conv.ClusterID,
-			UserID:       conv.UserID,
-			Username:     conv.User.Username,
-			RealName:     conv.User.RealName,
-			MessageCount: int(count),
-			Mine:         conv.UserID == uid,
-			CreatedAt:    conv.CreatedAt.Format("2006-01-02 15:04:05"),
-			UpdatedAt:    conv.UpdatedAt.Format("2006-01-02 15:04:05"),
+			ID:        conv.ID,
+			Title:     conv.Title,
+			ClusterID: conv.ClusterID,
+			UserID:    conv.UserID,
+			Username:  conv.User.Username,
+			RealName:  conv.User.RealName,
+			Mine:      conv.UserID == uid,
+			CreatedAt: conv.CreatedAt.Format("2006-01-02 15:04:05"),
+			UpdatedAt: conv.UpdatedAt.Format("2006-01-02 15:04:05"),
 		})
+	}
+
+	// Count only visible conversations. Chunk the unpaginated list to keep
+	// large admin views below PostgreSQL's bind parameter limit.
+	for batch := range slices.Chunk(ids, 10000) {
+		var counts []struct {
+			ConversationID uint
+			Total          int
+		}
+		h.db.Model(&model.ChatMessage{}).
+			Select("conversation_id, COUNT(*) AS total").
+			Where("conversation_id IN ?", batch).Group("conversation_id").Scan(&counts)
+		for _, row := range counts {
+			result[index[row.ConversationID]].MessageCount = row.Total
+		}
 	}
 
 	response.Success(c, result)

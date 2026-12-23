@@ -16,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // InspectionHandler 集群巡检处理器
@@ -536,6 +537,22 @@ func (h *InspectionHandler) checkNamespaces(ctx context.Context, client *k8s.Clu
 	if err != nil {
 		return []model.InspectionResult{checkFailure("namespace", "all", "", err)}
 	}
+	var quotaCounts, limitCounts map[string]int
+	if rule.CheckID == "namespace.quotas" && strings.TrimSpace(rule.Namespaces) == "" && len(namespaces.Items) > 1 {
+		// Each failed LIST falls back independently to the per-namespace check.
+		if quotas, err := client.Clientset.CoreV1().ResourceQuotas("").List(ctx, metav1.ListOptions{}); err == nil && quotas != nil {
+			quotaCounts = make(map[string]int)
+			for i := range quotas.Items {
+				quotaCounts[quotas.Items[i].Namespace]++
+			}
+		}
+		if limits, err := client.Clientset.CoreV1().LimitRanges("").List(ctx, metav1.ListOptions{}); err == nil && limits != nil {
+			limitCounts = make(map[string]int)
+			for i := range limits.Items {
+				limitCounts[limits.Items[i].Namespace]++
+			}
+		}
+	}
 	results := make([]model.InspectionResult, 0, len(namespaces.Items))
 	for _, namespace := range namespaces.Items {
 		if !namespaceAllowed(rule, namespace.Name) {
@@ -543,19 +560,33 @@ func (h *InspectionHandler) checkNamespaces(ctx context.Context, client *k8s.Clu
 		}
 		result := model.InspectionResult{ResourceType: "namespace", ResourceName: namespace.Name, Namespace: namespace.Name}
 		if rule.CheckID == "namespace.quotas" {
-			quotas, quotaErr := client.Clientset.CoreV1().ResourceQuotas(namespace.Name).List(ctx, metav1.ListOptions{})
-			limits, limitErr := client.Clientset.CoreV1().LimitRanges(namespace.Name).List(ctx, metav1.ListOptions{})
+			quotaCount, limitCount := quotaCounts[namespace.Name], limitCounts[namespace.Name]
+			var quotaErr, limitErr error
+			if quotaCounts == nil {
+				quotas, err := client.Clientset.CoreV1().ResourceQuotas(namespace.Name).List(ctx, metav1.ListOptions{})
+				quotaErr = err
+				if err == nil && quotas != nil {
+					quotaCount = len(quotas.Items)
+				}
+			}
+			if limitCounts == nil {
+				limits, err := client.Clientset.CoreV1().LimitRanges(namespace.Name).List(ctx, metav1.ListOptions{})
+				limitErr = err
+				if err == nil && limits != nil {
+					limitCount = len(limits.Items)
+				}
+			}
 			if quotaErr != nil || limitErr != nil {
 				result.Status = "unknown"
 				result.Message = fmt.Sprintf("无法读取 Namespace 配额策略: quota=%v limit=%v", quotaErr, limitErr)
-			} else if len(quotas.Items) == 0 && len(limits.Items) == 0 {
+			} else if quotaCount == 0 && limitCount == 0 {
 				result.Status = "warn"
 				result.Message = "Namespace 未配置 ResourceQuota 或 LimitRange"
 			} else {
 				result.Status = "pass"
-				result.Message = fmt.Sprintf("Namespace 已配置配额策略: ResourceQuota=%d、LimitRange=%d", len(quotas.Items), len(limits.Items))
+				result.Message = fmt.Sprintf("Namespace 已配置配额策略: ResourceQuota=%d、LimitRange=%d", quotaCount, limitCount)
 			}
-			result.Evidence = formatFindingEvidence("namespace", namespace.Name, namespace.Name, result.Message, map[string]any{"phase": namespace.Status.Phase, "resource_quotas": len(quotas.Items), "limit_ranges": len(limits.Items)})
+			result.Evidence = formatFindingEvidence("namespace", namespace.Name, namespace.Name, result.Message, map[string]any{"phase": namespace.Status.Phase, "resource_quotas": quotaCount, "limit_ranges": limitCount})
 		} else if namespace.Status.Phase == corev1.NamespaceActive {
 			result.Status = "pass"
 			result.Message = "Namespace Active"
@@ -627,8 +658,32 @@ func (h *InspectionHandler) checkIngresses(ctx context.Context, client *k8s.Clus
 	if err != nil {
 		return []model.InspectionResult{checkFailure("ingress", "all", "", err)}
 	}
+	var backends [][]string
+	var serviceExists func(string, string) bool
+	if rule.CheckID != "ingress.tls" {
+		backends = make([][]string, len(items.Items))
+		var keys []types.NamespacedName
+		for i := range items.Items {
+			item := &items.Items[i]
+			if !namespaceAllowed(rule, item.Namespace) {
+				continue
+			}
+			for _, spec := range item.Spec.Rules {
+				if spec.HTTP == nil {
+					continue
+				}
+				for _, path := range spec.HTTP.Paths {
+					if svc := path.Backend.Service; svc != nil {
+						backends[i] = append(backends[i], svc.Name)
+						keys = append(keys, types.NamespacedName{Namespace: item.Namespace, Name: svc.Name})
+					}
+				}
+			}
+		}
+		serviceExists = k8s.ServiceExists(ctx, client.Clientset, keys, strings.TrimSpace(rule.Namespaces) == "")
+	}
 	results := make([]model.InspectionResult, 0, len(items.Items))
-	for _, item := range items.Items {
+	for i, item := range items.Items {
 		if !namespaceAllowed(rule, item.Namespace) {
 			continue
 		}
@@ -660,17 +715,9 @@ func (h *InspectionHandler) checkIngresses(ctx context.Context, client *k8s.Clus
 			result.Evidence = formatFindingEvidence("ingress", item.Name, item.Namespace, result.Message, map[string]any{"hosts": hosts, "tls_hosts": tlsHosts})
 		} else {
 			missingServices := make([]string, 0)
-			for _, ruleSpec := range item.Spec.Rules {
-				if ruleSpec.HTTP == nil {
-					continue
-				}
-				for _, path := range ruleSpec.HTTP.Paths {
-					if path.Backend.Service == nil {
-						continue
-					}
-					if _, serviceErr := client.Clientset.CoreV1().Services(item.Namespace).Get(ctx, path.Backend.Service.Name, metav1.GetOptions{}); serviceErr != nil {
-						missingServices = append(missingServices, path.Backend.Service.Name)
-					}
+			for _, name := range backends[i] {
+				if !serviceExists(item.Namespace, name) {
+					missingServices = append(missingServices, name)
 				}
 			}
 			if len(missingServices) > 0 || len(item.Spec.Rules) == 0 {
@@ -1063,6 +1110,14 @@ func (h *InspectionHandler) checkServices(ctx context.Context, client *k8s.Clust
 		return results
 	}
 
+	keys := make([]types.NamespacedName, 0, len(services.Items))
+	for i := range services.Items {
+		svc := &services.Items[i]
+		if namespaceAllowed(rule, svc.Namespace) {
+			keys = append(keys, types.NamespacedName{Namespace: svc.Namespace, Name: svc.Name})
+		}
+	}
+	endpointsFor := k8s.EndpointLookup(ctx, client.Clientset, keys, strings.TrimSpace(rule.Namespaces) == "")
 	for _, svc := range services.Items {
 		if !namespaceAllowed(rule, svc.Namespace) {
 			continue
@@ -1073,9 +1128,9 @@ func (h *InspectionHandler) checkServices(ctx context.Context, client *k8s.Clust
 			Namespace:    svc.Namespace,
 		}
 
-		endpoints, endpointErr := client.Clientset.CoreV1().Endpoints(svc.Namespace).Get(ctx, svc.Name, metav1.GetOptions{})
+		endpoints, endpointErr := endpointsFor(svc.Namespace, svc.Name)
 		readyAddresses := 0
-		if endpointErr == nil {
+		if endpointErr == nil && endpoints != nil {
 			for _, subset := range endpoints.Subsets {
 				readyAddresses += len(subset.Addresses)
 			}

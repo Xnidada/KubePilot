@@ -302,6 +302,10 @@ func (h *Handler) ListRoles(c *gin.Context) {
 		response.InternalError(c, err.Error())
 		return
 	}
+	if len(roles) == 0 {
+		response.Success(c, []gin.H{})
+		return
+	}
 
 	// 解析权限
 	type RoleInfo struct {
@@ -314,12 +318,18 @@ func (h *Handler) ListRoles(c *gin.Context) {
 		CreatedAt   string               `json:"created_at"`
 	}
 
+	var counts []struct {
+		RoleID uint
+		Total  int64
+	}
+	h.db.Model(&model.User{}).Select("role_id, COUNT(*) AS total").Group("role_id").Scan(&counts)
+	users := make(map[uint]int64, len(counts))
+	for _, row := range counts {
+		users[row.RoleID] = row.Total
+	}
 	result := make([]RoleInfo, 0, len(roles))
 	for _, role := range roles {
 		permissions, _ := model.ParsePermissions(role.Permissions)
-
-		var userCount int64
-		h.db.Model(&model.User{}).Where("role_id = ?", role.ID).Count(&userCount)
 
 		result = append(result, RoleInfo{
 			ID:          role.ID,
@@ -327,7 +337,7 @@ func (h *Handler) ListRoles(c *gin.Context) {
 			Description: role.Description,
 			Permissions: permissions,
 			IsSystem:    role.IsSystem,
-			UserCount:   userCount,
+			UserCount:   users[role.ID],
 			CreatedAt:   role.CreatedAt.Format("2006-01-02 15:04:05"),
 		})
 	}

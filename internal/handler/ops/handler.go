@@ -12,6 +12,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Handler 运维工具处理器
@@ -259,7 +260,7 @@ func (h *Handler) GetNodePressure(c *gin.Context) {
 		return
 	}
 
-	ctx := context.Background()
+	ctx := c.Request.Context()
 	nodes, err := client.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		response.InternalError(c, err.Error())
@@ -269,18 +270,10 @@ func (h *Handler) GetNodePressure(c *gin.Context) {
 	// 获取所有 Pod
 	pods, _ := client.Clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
 
-	// 统计每个节点的资源使用
-	nodePods := make(map[string][]corev1.Pod)
-	if pods != nil {
-		for _, pod := range pods.Items {
-			if pod.Spec.NodeName != "" {
-				nodePods[pod.Spec.NodeName] = append(nodePods[pod.Spec.NodeName], pod)
-			}
-		}
-	}
-
+	allocated := nodeAllocations(pods)
 	var result []NodePressure
-	for _, node := range nodes.Items {
+	for i := range nodes.Items {
+		node := &nodes.Items[i]
 		np := NodePressure{
 			Name:   node.Name,
 			Taints: node.Spec.Taints,
@@ -314,23 +307,8 @@ func (h *Handler) GetNodePressure(c *gin.Context) {
 		// Pod 容量
 		np.PodCapacity = node.Status.Capacity.Pods().Value()
 
-		// 计算已分配资源
-		var cpuAllocated, memAllocated int64
-		podCount := 0
-		for _, pod := range nodePods[node.Name] {
-			podCount++
-			for _, c := range pod.Spec.Containers {
-				if c.Resources.Requests != nil {
-					if cpu, ok := c.Resources.Requests[corev1.ResourceCPU]; ok {
-						cpuAllocated += cpu.MilliValue()
-					}
-					if mem, ok := c.Resources.Requests[corev1.ResourceMemory]; ok {
-						memAllocated += mem.Value()
-					}
-				}
-			}
-		}
-
+		usage := allocated[node.Name]
+		cpuAllocated, memAllocated, podCount := usage.cpuMilli, usage.memoryBytes, usage.count
 		np.CPUAllocated = fmt.Sprintf("%dm", cpuAllocated)
 		np.MemAllocated = fmt.Sprintf("%dMi", memAllocated/1024/1024)
 		np.PodCount = podCount
@@ -369,6 +347,40 @@ func (h *Handler) GetNodePressure(c *gin.Context) {
 	}
 
 	response.Success(c, result)
+}
+
+type nodeAllocation struct {
+	count       int
+	cpuMilli    int64
+	memoryBytes int64
+}
+
+// Keep one total per node, without copying the Pod list. Pressure is based
+// on total bytes (unlike the per-container MiB used for cost reporting).
+func nodeAllocations(pods *corev1.PodList) map[string]nodeAllocation {
+	if pods == nil {
+		return nil
+	}
+	totals := make(map[string]nodeAllocation)
+	for i := range pods.Items {
+		spec := &pods.Items[i].Spec
+		if spec.NodeName == "" {
+			continue
+		}
+		total := totals[spec.NodeName]
+		total.count++
+		for j := range spec.Containers {
+			requests := spec.Containers[j].Resources.Requests
+			if cpu, ok := requests[corev1.ResourceCPU]; ok {
+				total.cpuMilli += cpu.MilliValue()
+			}
+			if mem, ok := requests[corev1.ResourceMemory]; ok {
+				total.memoryBytes += mem.Value()
+			}
+		}
+		totals[spec.NodeName] = total
+	}
+	return totals
 }
 
 // ==================== P0: 一键回滚 ====================
@@ -512,89 +524,8 @@ func (h *Handler) GetResourceGraph(c *gin.Context) {
 		return
 	}
 
-	ctx := context.Background()
-	graph := ResourceGraph{}
-
-	// 获取 Deployments
-	deploys, _ := client.Clientset.AppsV1().Deployments(namespace).List(ctx, metav1.ListOptions{})
-	if deploys != nil {
-		for _, d := range deploys.Items {
-			nodeID := fmt.Sprintf("Deployment/%s/%s", d.Namespace, d.Name)
-			graph.Nodes = append(graph.Nodes, ResourceNode{
-				ID: nodeID, Kind: "Deployment", Name: d.Name, Namespace: d.Namespace,
-				Status: fmt.Sprintf("%d/%d", d.Status.ReadyReplicas, int32Value(d.Spec.Replicas)),
-			})
-
-			// 获取关联的 ReplicaSet
-			rsList, _ := client.Clientset.AppsV1().ReplicaSets(d.Namespace).List(ctx, metav1.ListOptions{
-				LabelSelector: metav1.FormatLabelSelector(d.Spec.Selector),
-			})
-			if rsList != nil {
-				for _, rs := range rsList.Items {
-					for _, ref := range rs.OwnerReferences {
-						if ref.Name == d.Name {
-							rsID := fmt.Sprintf("ReplicaSet/%s/%s", rs.Namespace, rs.Name)
-							graph.Nodes = append(graph.Nodes, ResourceNode{
-								ID: rsID, Kind: "ReplicaSet", Name: rs.Name, Namespace: rs.Namespace,
-								Status: fmt.Sprintf("%d/%d", rs.Status.ReadyReplicas, int32Value(rs.Spec.Replicas)),
-							})
-							graph.Edges = append(graph.Edges, ResourceEdge{Source: nodeID, Target: rsID, Type: "owns"})
-
-							// 获取关联的 Pod
-							podList, _ := client.Clientset.CoreV1().Pods(rs.Namespace).List(ctx, metav1.ListOptions{
-								LabelSelector: metav1.FormatLabelSelector(rs.Spec.Selector),
-							})
-							if podList != nil {
-								for _, pod := range podList.Items {
-									for _, ref := range pod.OwnerReferences {
-										if ref.Name == rs.Name {
-											podID := fmt.Sprintf("Pod/%s/%s", pod.Namespace, pod.Name)
-											graph.Nodes = append(graph.Nodes, ResourceNode{
-												ID: podID, Kind: "Pod", Name: pod.Name, Namespace: pod.Namespace,
-												Status: string(pod.Status.Phase),
-											})
-											graph.Edges = append(graph.Edges, ResourceEdge{Source: rsID, Target: podID, Type: "owns"})
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-
-			// 获取关联的 Service
-			svcs, _ := client.Clientset.CoreV1().Services(d.Namespace).List(ctx, metav1.ListOptions{})
-			if svcs != nil {
-				for _, svc := range svcs.Items {
-					// 检查 selector 是否匹配
-					matches := true
-					for k, v := range svc.Spec.Selector {
-						if d.Spec.Template.Labels[k] != v {
-							matches = false
-							break
-						}
-					}
-					if matches && len(svc.Spec.Selector) > 0 {
-						svcID := fmt.Sprintf("Service/%s/%s", svc.Namespace, svc.Name)
-						graph.Nodes = append(graph.Nodes, ResourceNode{
-							ID: svcID, Kind: "Service", Name: svc.Name, Namespace: svc.Namespace,
-							Status: string(svc.Spec.Type),
-						})
-						graph.Edges = append(graph.Edges, ResourceEdge{Source: svcID, Target: nodeID, Type: "selects"})
-					}
-				}
-			}
-		}
-	}
-
-	// 去重
-	graph.Nodes = dedupNodes(graph.Nodes)
-	graph.Edges = dedupEdges(graph.Edges)
-
-	response.Success(c, graph)
+	response.Success(c, resourceGraph(c.Request.Context(), client.Clientset, namespace))
 }
-
 // ==================== P1: RBAC 可视化 ====================
 
 // RBACInfo RBAC 信息
@@ -753,7 +684,7 @@ func (h *Handler) FindIdleResources(c *gin.Context) {
 		return
 	}
 
-	ctx := context.Background()
+	ctx := c.Request.Context()
 	var idleResources []IdleResource
 
 	// 1. 查找 Completed/Failed 的 Job（超过 24 小时）
@@ -829,21 +760,29 @@ func (h *Handler) FindIdleResources(c *gin.Context) {
 	// 4. 查找没有后端的 Service
 	svcs, _ := client.Clientset.CoreV1().Services("").List(ctx, metav1.ListOptions{})
 	if svcs != nil {
-		for _, svc := range svcs.Items {
+		keys := make([]types.NamespacedName, 0, len(svcs.Items))
+		created := make(map[types.NamespacedName]time.Time, len(svcs.Items))
+		for i := range svcs.Items {
+			svc := &svcs.Items[i]
 			if svc.Namespace == "kube-system" || svc.Namespace == "kubernetes" {
 				continue
 			}
 			if svc.Spec.ClusterIP == "None" {
 				continue // Headless Service
 			}
-			// 检查是否有 Endpoints
-			ep, _ := client.Clientset.CoreV1().Endpoints(svc.Namespace).Get(ctx, svc.Name, metav1.GetOptions{})
-			if ep != nil && len(ep.Subsets) == 0 {
+			key := types.NamespacedName{Namespace: svc.Namespace, Name: svc.Name}
+			keys = append(keys, key)
+			created[key] = svc.CreationTimestamp.Time
+		}
+		lookup := k8s.EndpointLookup(ctx, client.Clientset, keys, true)
+		for _, key := range keys {
+			ep, err := lookup(key.Namespace, key.Name)
+			if err == nil && ep != nil && len(ep.Subsets) == 0 {
 				idleResources = append(idleResources, IdleResource{
 					Kind:      "Service",
-					Name:      svc.Name,
-					Namespace: svc.Namespace,
-					Age:       timeSince(svc.CreationTimestamp.Time),
+					Name:      key.Name,
+					Namespace: key.Namespace,
+					Age:       timeSince(created[key]),
 					Reason:    "没有后端 Endpoints",
 				})
 			}
@@ -969,8 +908,8 @@ func int32Value(p *int32) int32 {
 }
 
 func dedupNodes(nodes []ResourceNode) []ResourceNode {
-	seen := make(map[string]bool)
-	var result []ResourceNode
+	seen := make(map[string]bool, len(nodes))
+	result := nodes[:0]
 	for _, n := range nodes {
 		if !seen[n.ID] {
 			seen[n.ID] = true
@@ -981,10 +920,10 @@ func dedupNodes(nodes []ResourceNode) []ResourceNode {
 }
 
 func dedupEdges(edges []ResourceEdge) []ResourceEdge {
-	seen := make(map[string]bool)
-	var result []ResourceEdge
+	seen := make(map[[2]string]bool, len(edges))
+	result := edges[:0]
 	for _, e := range edges {
-		key := fmt.Sprintf("%s->%s", e.Source, e.Target)
+		key := [2]string{e.Source, e.Target}
 		if !seen[key] {
 			seen[key] = true
 			result = append(result, e)

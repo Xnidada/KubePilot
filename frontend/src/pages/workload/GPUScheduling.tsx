@@ -1,31 +1,27 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import {
   Card, Table, Button, Space, Typography, Select, Tag, Progress, Row, Col, Statistic, Empty
 } from 'antd'
 import { ReloadOutlined, CloudServerOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { getClusterList, Cluster } from '../../api/cluster'
-import { getNodes } from '../../api/workload'
-import { get } from '../../api/request'
+import { getGPUInfo, GPUInfo } from '../../api/workload'
 
 const { Title } = Typography
-
-interface GPUInfo {
-  node: string
-  gpu_type: string
-  total: number
-  allocated: number
-  free: number
-}
 
 const GPUScheduling: React.FC = () => {
   const [clusters, setClusters] = useState<Cluster[]>([])
   const [selectedCluster, setSelectedCluster] = useState<number>(0)
   const [gpus, setGpus] = useState<GPUInfo[]>([])
   const [loading, setLoading] = useState(false)
+  const requestID = useRef(0)
 
   useEffect(() => { fetchClusters() }, [])
-  useEffect(() => { if (selectedCluster) fetchGPUInfo() }, [selectedCluster])
+  useEffect(() => {
+    setGpus([])
+    if (selectedCluster) fetchGPUInfo()
+    return () => { requestID.current++ }
+  }, [selectedCluster])
 
   const fetchClusters = async () => {
     try {
@@ -36,46 +32,13 @@ const GPUScheduling: React.FC = () => {
   }
 
   const fetchGPUInfo = async () => {
+    const id = ++requestID.current
     setLoading(true)
     try {
-      // 获取节点信息，提取 GPU 资源
-      const nodesRes = await getNodes(selectedCluster)
-      const nodes = nodesRes.data || []
-
-      const gpuList: GPUInfo[] = []
-
-      for (const node of nodes) {
-        // 从节点获取 GPU 信息（通过 metrics API 或直接查询）
-        try {
-          const nodeDetail = await get<{ code: number; data: any }>(
-            `/clusters/${selectedCluster}/workloads/nodes/${node.name}`
-          )
-          if (nodeDetail.data) {
-            const capacity = nodeDetail.data.capacity || {}
-            const allocated = nodeDetail.data.allocatable || {}
-
-            // 检查 nvidia.com/gpu
-            const gpuCapacity = parseInt(capacity['nvidia.com/gpu'] || '0')
-            const gpuAllocatable = parseInt(allocated['nvidia.com/gpu'] || '0')
-
-            if (gpuCapacity > 0) {
-              gpuList.push({
-                node: node.name,
-                gpu_type: 'nvidia.com/gpu',
-                total: gpuCapacity,
-                allocated: gpuCapacity - gpuAllocatable,
-                free: gpuAllocatable,
-              })
-            }
-          }
-        } catch (e) {
-          // 节点没有 GPU
-        }
-      }
-
-      setGpus(gpuList)
+      const rows = await getGPUInfo(selectedCluster)
+      if (id === requestID.current) setGpus(rows)
     } catch (e) { console.error(e) }
-    finally { setLoading(false) }
+    finally { if (id === requestID.current) setLoading(false) }
   }
 
   const totalGPU = gpus.reduce((sum, g) => sum + g.total, 0)

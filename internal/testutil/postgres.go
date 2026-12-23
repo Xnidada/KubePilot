@@ -2,8 +2,10 @@
 package testutil
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,7 +18,7 @@ import (
 
 // Postgres never migrates the application's schema. Every test gets its own
 // generated search_path and drops only that schema on completion.
-func Postgres(t *testing.T, models ...any) *gorm.DB {
+func Postgres(t testing.TB, models ...any) *gorm.DB {
 	t.Helper()
 	dsn := os.Getenv("KUBEPILOT_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -54,6 +56,23 @@ func Postgres(t *testing.T, models ...any) *gorm.DB {
 		}
 	}
 	return db
+}
+
+// CountQueries returns a session for the handler under test and a per-session
+// statement counter. Test fixture writes on the original DB aren't counted.
+func CountQueries(db *gorm.DB) (*gorm.DB, func() int64) {
+	counter := &queryCounter{Interface: db.Logger}
+	return db.Session(&gorm.Session{Logger: counter}), counter.count.Load
+}
+
+type queryCounter struct {
+	logger.Interface
+	count atomic.Int64
+}
+
+func (q *queryCounter) Trace(ctx context.Context, begin time.Time, fc func() (string, int64), err error) {
+	q.count.Add(1)
+	q.Interface.Trace(ctx, begin, fc, err)
 }
 
 // WaitForRowLock proves a competing statement is blocked, without relying on

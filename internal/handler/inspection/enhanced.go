@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -182,33 +183,58 @@ func findingFingerprint(checkID, resourceType, namespace, name string) string {
 }
 
 func (h *InspectionHandler) applyBaseline(results []model.InspectionResult, clusterID, ruleID uint) {
-	if h.db == nil {
+	if h.db == nil || len(results) == 0 {
 		return
 	}
-	for i := range results {
-		var previous model.InspectionResult
-		err := h.db.Table("inspection_results").
-			Joins("JOIN inspection_reports ON inspection_reports.id = inspection_results.report_id").
-			Where("inspection_reports.cluster_id = ? AND inspection_reports.rule_id = ? AND inspection_results.fingerprint = ?", clusterID, ruleID, results[i].Fingerprint).
-			Order("inspection_results.created_at DESC").First(&previous).Error
-		if err == nil {
-			results[i].FirstSeenAt = previous.FirstSeenAt
-			if results[i].FirstSeenAt == nil {
-				results[i].FirstSeenAt = previous.LastSeenAt
-			}
-			results[i].Occurrence = previous.Occurrence + 1
-			continue
-		}
-		if err != nil && !errorsIsNotFound(err) {
-			continue
-		}
-		now := time.Now()
-		results[i].FirstSeenAt = &now
+	type baseline struct {
+		Fingerprint string
+		FirstSeenAt *time.Time
+		LastSeenAt  *time.Time
+		Occurrence  int
 	}
-}
-
-func errorsIsNotFound(err error) bool {
-	return err == gorm.ErrRecordNotFound
+	query := h.db.Table("inspection_results AS f").
+		Joins("JOIN inspection_reports AS r ON r.id = f.report_id").
+		Where("r.cluster_id = ? AND r.rule_id = ?", clusterID, ruleID).
+		Session(&gorm.Session{})
+	const fields = "f.fingerprint, f.first_seen_at, f.last_seen_at, f.occurrence"
+	// Preserve First's ascending primary key tie-break for equal timestamps.
+	const newest = "f.created_at DESC, f.id ASC"
+	for batch := range slices.Chunk(results, 10000) {
+		fingerprints := make([]string, len(batch))
+		for i := range batch {
+			fingerprints[i] = batch[i].Fingerprint
+		}
+		var rows []baseline
+		err := query.Select("DISTINCT ON (f.fingerprint) "+fields).
+			Where("f.fingerprint IN ?", fingerprints).
+			Order("f.fingerprint, " + newest).Find(&rows).Error
+		latest := make(map[string]baseline, len(rows))
+		for _, row := range rows {
+			latest[row.Fingerprint] = row
+		}
+		for i := range batch {
+			result := &batch[i]
+			previous, found := latest[result.Fingerprint]
+			if err != nil {
+				lookupErr := query.Select(fields).Where("f.fingerprint = ?", result.Fingerprint).
+					Order(newest).Take(&previous).Error
+				if lookupErr != nil && lookupErr != gorm.ErrRecordNotFound {
+					continue
+				}
+				found = lookupErr == nil
+			}
+			if !found {
+				now := time.Now()
+				result.FirstSeenAt = &now
+				continue
+			}
+			result.FirstSeenAt = previous.FirstSeenAt
+			if result.FirstSeenAt == nil {
+				result.FirstSeenAt = previous.LastSeenAt
+			}
+			result.Occurrence = previous.Occurrence + 1
+		}
+	}
 }
 
 func inspectionRiskScore(results []model.InspectionResult) float64 {

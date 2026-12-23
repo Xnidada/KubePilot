@@ -34,14 +34,28 @@ func (h *Handler) ListTenants(c *gin.Context) {
 		response.InternalError(c, err.Error())
 		return
 	}
+	if len(tenants) == 0 {
+		response.Success(c, []gin.H{})
+		return
+	}
 
 	// 统计每个租户的成员数和命名空间数
+	countByTenant := func(table any) map[uint]int64 {
+		var counts []struct {
+			TenantID uint
+			Total    int64
+		}
+		h.db.Model(table).Select("tenant_id, COUNT(*) AS total").Group("tenant_id").Scan(&counts)
+		result := make(map[uint]int64, len(counts))
+		for _, row := range counts {
+			result[row.TenantID] = row.Total
+		}
+		return result
+	}
+	members := countByTenant(&model.TenantMember{})
+	namespaces := countByTenant(&model.TenantNamespace{})
 	result := make([]gin.H, 0, len(tenants))
 	for _, t := range tenants {
-		var memberCount, nsCount int64
-		h.db.Model(&model.TenantMember{}).Where("tenant_id = ?", t.ID).Count(&memberCount)
-		h.db.Model(&model.TenantNamespace{}).Where("tenant_id = ?", t.ID).Count(&nsCount)
-
 		result = append(result, gin.H{
 			"id":              t.ID,
 			"name":            t.Name,
@@ -53,8 +67,8 @@ func (h *Handler) ListTenants(c *gin.Context) {
 			"max_namespaces":  t.MaxNamespaces,
 			"max_pods":        t.MaxPods,
 			"status":          t.Status,
-			"member_count":    memberCount,
-			"namespace_count": nsCount,
+			"member_count":    members[t.ID],
+			"namespace_count": namespaces[t.ID],
 			"created_at":      t.CreatedAt,
 		})
 	}

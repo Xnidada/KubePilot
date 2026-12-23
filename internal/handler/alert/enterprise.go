@@ -203,23 +203,7 @@ func (h *EnterpriseHandler) AnalyzeIncidentCorrelation(c *gin.Context) {
 		response.InternalError(c, err.Error())
 		return
 	}
-	shared := map[string]int{}
-	var sourceLinks []model.IncidentAlert
-	_ = h.db.Where("incident_id = ?", source.ID).Find(&sourceLinks).Error
-	for _, link := range sourceLinks {
-		var history model.AlertHistory
-		if h.db.First(&history, link.HistoryID).Error != nil {
-			continue
-		}
-		var labels map[string]string
-		if json.Unmarshal([]byte(history.Labels), &labels) == nil {
-			for _, key := range []string{"service", "workload", "app", "component", "team", "namespace"} {
-				if labels[key] != "" {
-					shared[key+"="+labels[key]]++
-				}
-			}
-		}
-	}
+	shared := incidentDimensions(h.db.WithContext(c.Request.Context()), source.ID)
 	candidates := make([]string, 0, 3)
 	for dimension, count := range shared {
 		if count > 0 {
@@ -230,6 +214,37 @@ func (h *EnterpriseHandler) AnalyzeIncidentCorrelation(c *gin.Context) {
 		}
 	}
 	response.Success(c, gin.H{"incident_id": source.ID, "correlated_incidents": related, "shared_dimensions": shared, "root_cause_candidates": candidates})
+}
+
+// Stream the optional evidence so a large incident never buffers all label
+// payloads. A failed query still leaves related incidents available.
+func incidentDimensions(db *gorm.DB, incidentID uint) map[string]int {
+	rows, err := db.Model(&model.IncidentAlert{}).
+		Select("alert_history.labels").
+		Joins("JOIN alert_history ON alert_history.id = incident_alerts.history_id").
+		Where("incident_alerts.incident_id = ?", incidentID).Rows()
+	if err != nil {
+		return map[string]int{}
+	}
+	defer rows.Close()
+	shared := make(map[string]int)
+	for rows.Next() {
+		var raw []byte
+		var labels map[string]string
+		if err := rows.Scan(&raw); err != nil || json.Unmarshal(raw, &labels) != nil {
+			continue
+		}
+		for _, key := range []string{"service", "workload", "app", "component", "team", "namespace"} {
+			if labels[key] != "" {
+				shared[key+"="+labels[key]]++
+			}
+		}
+	}
+	if rows.Err() != nil {
+		// Don't rank candidates using a partial result.
+		return map[string]int{}
+	}
+	return shared
 }
 
 func (h *EnterpriseHandler) ListActions(c *gin.Context) {
@@ -648,55 +663,79 @@ func (h *EnterpriseHandler) Analytics(c *gin.Context) {
 		hours = 720
 	}
 	since := time.Now().Add(-time.Duration(hours) * time.Hour)
+	db := h.db.WithContext(c.Request.Context())
+
+	// Include external alerts and deleted rules in the global totals. Only
+	// the quality breakdown requires a live rule.
+	type ruleQuality struct {
+		DeliveryFailed int64   `json:"delivery_failed"`
+		Firing         int64   `json:"firing"`
+		Name           string  `json:"name"`
+		NoiseRate      float64 `json:"noise_rate"`
+		Resolved       int64   `json:"resolved"`
+		RuleID         uint    `json:"rule_id"`
+		Suppressed     int64   `json:"suppressed"`
+		Total          int64   `json:"total"`
+	}
+	var counts []ruleQuality
+	db.Model(&model.AlertHistory{}).
+		Select(`rule_id, COUNT(*) AS total,
+			COUNT(*) FILTER (WHERE status = 'firing') AS firing,
+			COUNT(*) FILTER (WHERE status = 'resolved') AS resolved,
+			COUNT(*) FILTER (WHERE state = 'suppressed') AS suppressed`).
+		Where("triggered_at >= ?", since).Group("rule_id").Scan(&counts)
+
 	var total, firing, resolved, suppressed int64
-	h.db.Model(&model.AlertHistory{}).Where("triggered_at >= ?", since).Count(&total)
-	h.db.Model(&model.AlertHistory{}).Where("triggered_at >= ? AND status = ?", since, "firing").Count(&firing)
-	h.db.Model(&model.AlertHistory{}).Where("triggered_at >= ? AND status = ?", since, "resolved").Count(&resolved)
-	h.db.Model(&model.AlertHistory{}).Where("triggered_at >= ? AND state = ?", since, "suppressed").Count(&suppressed)
-	var incidentRows []model.Incident
-	_ = h.db.Where("first_seen_at >= ?", since).Find(&incidentRows).Error
-	var mtta, mttr float64
-	var acked, recovered int
-	for _, incident := range incidentRows {
-		if incident.MTTASeconds > 0 {
-			mtta += float64(incident.MTTASeconds)
-			acked++
-		}
-		if incident.MTTRSeconds > 0 {
-			mttr += float64(incident.MTTRSeconds)
-			recovered++
-		}
+	byRule := make(map[uint]*ruleQuality, len(counts))
+	for i := range counts {
+		row := &counts[i]
+		total += row.Total
+		firing += row.Firing
+		resolved += row.Resolved
+		suppressed += row.Suppressed
+		byRule[row.RuleID] = row
 	}
 	noiseRate := float64(0)
 	if total > 0 {
 		noiseRate = float64(suppressed) / float64(total)
 	}
-	var quality []gin.H
-	var rules []model.AlertRule
-	_ = h.db.Find(&rules).Error
+
+	// Delivery attempts have their own time window. Joining them into the
+	// history aggregation would also count an alert once per delivery.
+	var failures []struct {
+		RuleID uint
+		Failed int64
+	}
+	db.Model(&model.NotificationDelivery{}).
+		Select("alert_history.rule_id, COUNT(*) AS failed").
+		Joins("JOIN alert_history ON alert_history.id = notification_deliveries.history_id").
+		Where("notification_deliveries.created_at >= ? AND notification_deliveries.status = ?", since, "failed").
+		Group("alert_history.rule_id").Scan(&failures)
+	for _, failure := range failures {
+		if row := byRule[failure.RuleID]; row != nil {
+			row.DeliveryFailed = failure.Failed
+		}
+	}
+	var rules []struct {
+		ID   uint
+		Name string
+	}
+	db.Model(&model.AlertRule{}).Select("id", "name").Find(&rules)
+	var quality []*ruleQuality
 	for _, rule := range rules {
-		var ruleTotal, ruleFiring, ruleResolved, deliveryFailed int64
-		h.db.Model(&model.AlertHistory{}).Where("rule_id = ? AND triggered_at >= ?", rule.ID, since).Count(&ruleTotal)
-		h.db.Model(&model.AlertHistory{}).Where("rule_id = ? AND triggered_at >= ? AND status = ?", rule.ID, since, "firing").Count(&ruleFiring)
-		h.db.Model(&model.AlertHistory{}).Where("rule_id = ? AND triggered_at >= ? AND status = ?", rule.ID, since, "resolved").Count(&ruleResolved)
-		h.db.Model(&model.NotificationDelivery{}).Joins("JOIN alert_history ON alert_history.id = notification_deliveries.history_id").Where("alert_history.rule_id = ? AND notification_deliveries.created_at >= ? AND notification_deliveries.status = ?", rule.ID, since, "failed").Count(&deliveryFailed)
-		var ruleSuppressed int64
-		h.db.Model(&model.AlertHistory{}).Where("rule_id = ? AND triggered_at >= ? AND state = ?", rule.ID, since, "suppressed").Count(&ruleSuppressed)
-		ruleNoise := float64(0)
-		if ruleTotal > 0 {
-			ruleNoise = float64(ruleSuppressed) / float64(ruleTotal)
-		}
-		if ruleTotal > 0 {
-			quality = append(quality, gin.H{"rule_id": rule.ID, "name": rule.Name, "total": ruleTotal, "firing": ruleFiring, "resolved": ruleResolved, "delivery_failed": deliveryFailed, "suppressed": ruleSuppressed, "noise_rate": ruleNoise})
+		if row := byRule[rule.ID]; row != nil {
+			row.Name = rule.Name
+			row.NoiseRate = float64(row.Suppressed) / float64(row.Total)
+			quality = append(quality, row)
 		}
 	}
-	if acked > 0 {
-		mtta /= float64(acked)
-	}
-	if recovered > 0 {
-		mttr /= float64(recovered)
-	}
-	response.Success(c, gin.H{"window_hours": hours, "total_alerts": total, "firing_alerts": firing, "resolved_alerts": resolved, "suppressed_alerts": suppressed, "noise_rate": noiseRate, "mtta_seconds": mtta, "mttr_seconds": mttr, "rule_quality": quality})
+
+	var times struct{ MTTA, MTTR float64 }
+	db.Model(&model.Incident{}).
+		Select(`COALESCE(AVG(mtta_seconds::double precision) FILTER (WHERE mtta_seconds > 0), 0) AS mtta,
+			COALESCE(AVG(mttr_seconds::double precision) FILTER (WHERE mttr_seconds > 0), 0) AS mttr`).
+		Where("first_seen_at >= ?", since).Scan(&times)
+	response.Success(c, gin.H{"window_hours": hours, "total_alerts": total, "firing_alerts": firing, "resolved_alerts": resolved, "suppressed_alerts": suppressed, "noise_rate": noiseRate, "mtta_seconds": times.MTTA, "mttr_seconds": times.MTTR, "rule_quality": quality})
 }
 
 func (h *EnterpriseHandler) Overview(c *gin.Context) {
