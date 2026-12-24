@@ -1,5 +1,5 @@
-import { useEffect, useState, useRef } from 'react'
-import { Card, Row, Col, Statistic, Typography, Select, Table, Tag, Space, Progress } from 'antd'
+import { useEffect, useRef } from 'react'
+import { Card, Row, Col, Statistic, Typography, Table, Tag, Space, Progress } from 'antd'
 import {
   ClusterOutlined,
   CloudServerOutlined,
@@ -12,20 +12,19 @@ import { GridComponent, LegendComponent, TitleComponent, TooltipComponent } from
 import { LabelLayout } from 'echarts/features'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { ColumnsType } from 'antd/es/table'
-import { getClusterList, Cluster } from '../../api/cluster'
-import { getDashboardMetrics, DashboardMetrics, DeploymentMetric, NodeMetric } from '../../api/metrics'
+import { useMonitorQuery, useMonitorScope } from '../../hooks/useMonitoring'
+import { getDashboardMetrics, DeploymentMetric, NodeMetric } from '../../api/metrics'
 
 echarts.use([
   BarChart, GaugeChart, PieChart, GridComponent, LegendComponent,
   TitleComponent, TooltipComponent, LabelLayout, CanvasRenderer,
 ])
 
-const { Title, Text } = Typography
+const { Text } = Typography
 
 const MonitorDashboard: React.FC = () => {
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [overview, setOverview] = useState<DashboardMetrics | null>(null)
+  const scope = useMonitorScope('metrics')
+  const { data: overview, notice } = useMonitorQuery(scope.id, getDashboardMetrics, '无法读取集群资源监控')
   const deployMetrics = overview?.deployments ?? []
   const nodeMetrics = overview?.nodes ?? []
 
@@ -40,15 +39,6 @@ const MonitorDashboard: React.FC = () => {
   const deployChartInstance = useRef<echarts.ECharts | null>(null)
 
   useEffect(() => {
-    let active = true
-    getClusterList(1, 100).then(({ data }) => {
-      if (!active) return
-      setClusters(data || [])
-      if (data?.length) setSelectedCluster(data[0].id)
-    }).catch(error => {
-      if (active) console.error('Failed to fetch clusters:', error)
-    })
-
     // 窗口大小调整时重新渲染图表
     const handleResize = () => {
       cpuChartInstance.current?.resize()
@@ -59,43 +49,32 @@ const MonitorDashboard: React.FC = () => {
     window.addEventListener('resize', handleResize)
 
     return () => {
-      active = false
       window.removeEventListener('resize', handleResize)
-      // 清理图表实例
-      cpuChartInstance.current?.dispose()
-      memChartInstance.current?.dispose()
-      podChartInstance.current?.dispose()
-      deployChartInstance.current?.dispose()
     }
   }, [])
 
   useEffect(() => {
-    if (!selectedCluster) return
-    let active = true
-    getDashboardMetrics(selectedCluster).then(data => {
-      if (active) setOverview(data)
-    }).catch(error => {
-      if (active) console.error('Failed to fetch metrics:', error)
-    })
-    return () => { active = false }
-  }, [selectedCluster])
-
-  useEffect(() => {
     if (!overview) return
     const frame = requestAnimationFrame(renderCharts)
-    return () => cancelAnimationFrame(frame)
+    return () => {
+      cancelAnimationFrame(frame)
+      for (const ref of [cpuChartInstance, memChartInstance, podChartInstance, deployChartInstance]) {
+        ref.current?.dispose()
+        ref.current = null
+      }
+    }
   }, [overview])
 
   const renderCharts = () => {
     if (!overview) return
 
-    // CPU 使用率图表
+    // CPU 分配率图表
     if (cpuChartRef.current) {
       if (!cpuChartInstance.current) {
         cpuChartInstance.current = echarts.init(cpuChartRef.current)
       }
       cpuChartInstance.current.setOption({
-        title: { text: 'CPU 使用率', left: 'center' },
+        title: { text: 'CPU 分配率', left: 'center' },
         tooltip: { trigger: 'item' },
         series: [{
           type: 'gauge',
@@ -130,13 +109,13 @@ const MonitorDashboard: React.FC = () => {
       })
     }
 
-    // 内存使用率图表
+    // 内存分配率图表
     if (memChartRef.current) {
       if (!memChartInstance.current) {
         memChartInstance.current = echarts.init(memChartRef.current)
       }
       memChartInstance.current.setOption({
-        title: { text: '内存使用率', left: 'center' },
+        title: { text: '内存分配率', left: 'center' },
         tooltip: { trigger: 'item' },
         series: [{
           type: 'gauge',
@@ -211,8 +190,8 @@ const MonitorDashboard: React.FC = () => {
       }
 
       const names = deployMetrics.map(d => d.name)
-      const cpuUsage = deployMetrics.map(d => d.cpu_usage_m || d.cpu_request_m)
-      const memUsage = deployMetrics.map(d => d.memory_usage_mi || d.memory_request_mi)
+      const cpuUsage = deployMetrics.map(d => d.cpu_usage_m)
+      const memUsage = deployMetrics.map(d => d.memory_usage_mi)
 
       deployChartInstance.current.setOption({
         title: { text: 'Deployment 资源使用', left: 'center' },
@@ -340,7 +319,7 @@ const MonitorDashboard: React.FC = () => {
       render: (_, record) => (
         <Space direction="vertical" size={0} style={{ width: 120 }}>
           <Text style={{ fontSize: 12 }}>
-            {record.cpu_usage_m || record.cpu_request_m}m
+            {record.cpu_usage_m}m
           </Text>
           {record.cpu_usage_percent > 0 && (
             <Progress
@@ -358,7 +337,7 @@ const MonitorDashboard: React.FC = () => {
       render: (_, record) => (
         <Space direction="vertical" size={0} style={{ width: 120 }}>
           <Text style={{ fontSize: 12 }}>
-            {record.memory_usage_mi || record.memory_request_mi}Mi
+            {record.memory_usage_mi}Mi
           </Text>
           {record.memory_usage_percent > 0 && (
             <Progress
@@ -377,18 +356,11 @@ const MonitorDashboard: React.FC = () => {
     },
   ]
 
+  const header = scope.header('监控概览')
+  if (!overview) return <>{header}{notice}</>
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-        <Title level={4}>监控概览</Title>
-        <Select
-          value={selectedCluster}
-          onChange={setSelectedCluster}
-          style={{ width: 200 }}
-          placeholder="选择集群"
-          options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
-        />
-      </div>
+      {header}
 
       {/* 集群概览卡片 */}
       <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>
@@ -396,7 +368,7 @@ const MonitorDashboard: React.FC = () => {
           <Card>
             <Statistic
               title="节点数量"
-              value={overview?.node_count || 0}
+              value={overview.node_count ?? '—'}
               prefix={<ClusterOutlined style={{ color: '#1890ff' }} />}
             />
           </Card>
@@ -405,7 +377,7 @@ const MonitorDashboard: React.FC = () => {
           <Card>
             <Statistic
               title="Deployment"
-              value={overview?.deployment_count || 0}
+              value={overview.deployment_count ?? '—'}
               prefix={<AppstoreOutlined style={{ color: '#52c41a' }} />}
             />
           </Card>
@@ -414,7 +386,7 @@ const MonitorDashboard: React.FC = () => {
           <Card>
             <Statistic
               title="Pod 总数"
-              value={overview?.pod_count || 0}
+              value={overview.pod_count ?? '—'}
               prefix={<CloudServerOutlined style={{ color: '#722ed1' }} />}
             />
           </Card>
@@ -423,7 +395,7 @@ const MonitorDashboard: React.FC = () => {
           <Card>
             <Statistic
               title="运行中"
-              value={overview?.pod_running || 0}
+              value={overview.pod_running ?? '—'}
               prefix={<DashboardOutlined style={{ color: '#52c41a' }} />}
               valueStyle={{ color: '#52c41a' }}
             />

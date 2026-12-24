@@ -1,60 +1,63 @@
-import { useState, useEffect } from 'react'
+import { useState, useLayoutEffect, useRef, type Key } from 'react'
 import {
-  Card, Button, Space, Typography, Select, message, Tag, Table, Alert, Empty
+  Card, Button, Modal, Tag, Table, Alert, Empty
 } from 'antd'
 import {
   ReloadOutlined, DeleteOutlined
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { getClusterList, Cluster } from '../../api/cluster'
+import { useMonitorQuery, useMonitorScope } from '../../hooks/useMonitoring'
+import { useAuthStore } from '../../stores/auth'
 import { findIdleResources, cleanIdleResources, IdleResource } from '../../api/ops'
 
-const { Title } = Typography
+const scan = async (id: number) => (await findIdleResources(id)).data.resources || []
+const rowKey = (row: IdleResource) => `${row.kind}/${row.namespace}/${row.name}`
+type CleanupReply = { data?: { results?: { kind: string; ns: string; name: string; status: string }[] } }
 
 const IdleResourcesPage: React.FC = () => {
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [resources, setResources] = useState<IdleResource[]>([])
-  const [selectedKeys, setSelectedKeys] = useState<string[]>([])
-  const [loading, setLoading] = useState(false)
+  const scope = useMonitorScope('operations')
+  const canClean = useAuthStore(s => s.hasPermission('operations', 'execute'))
+  const { data: resources, loading, refresh, notice } = useMonitorQuery(scope.id, scan, '无法完成闲置资源扫描')
+  const [keys, setKeys] = useState<Key[]>([])
+  const [confirmation, confirm] = useState<Key[]>()
   const [cleaning, setCleaning] = useState(false)
+  const [report, setReport] = useState<{ cluster: number; removed: number; unconfirmed: string[] }>()
+  const latest = useRef<Key[]>()
 
-  useEffect(() => { fetchClusters() }, [])
-  useEffect(() => { if (selectedCluster) fetchResources() }, [selectedCluster])
+  useLayoutEffect(() => {
+    setKeys([])
+    confirm(undefined)
+  }, [resources, scope.id, canClean])
 
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data?.length > 0) setSelectedCluster(res.data[0].id)
-    } catch (e) { console.error(e) }
-  }
+  useLayoutEffect(() => {
+    latest.current = resources && canClean && confirmation === keys ? keys : undefined
+    return () => { latest.current = undefined }
+  }, [resources, canClean, keys, confirmation])
 
-  const fetchResources = async () => {
-    setLoading(true)
-    try {
-      const res = await findIdleResources(selectedCluster)
-      setResources(res.data.resources || [])
-    } catch (e) { console.error(e) }
-    finally { setLoading(false) }
-  }
-
+  const selected = resources?.filter(row => keys.includes(rowKey(row))) || []
   const handleClean = async () => {
-    if (selectedKeys.length === 0) {
-      message.warning('请先选择要清理的资源')
-      return
-    }
+    if (!scope.id || !canClean || !confirmation || confirmation !== latest.current || !selected.length || cleaning) return
+    latest.current = undefined
+    const cluster = scope.id
+    const removed = new Set<string>()
     setCleaning(true)
     try {
-      const toClean = resources
-        .filter(r => selectedKeys.includes(`${r.kind}/${r.namespace}/${r.name}`))
-        .map(r => ({ kind: r.kind, name: r.name, namespace: r.namespace }))
-      await cleanIdleResources(selectedCluster, toClean)
-      message.success(`已清理 ${toClean.length} 个资源`)
-      setSelectedKeys([])
-      fetchResources()
-    } catch (e) { message.error('清理失败') }
-    finally { setCleaning(false) }
+      const reply = await cleanIdleResources(cluster, selected.map(({ kind, name, namespace }) =>
+        ({ kind, name, namespace }))) as CleanupReply
+      for (const item of reply?.data?.results || []) {
+        if (item.status === 'deleted') removed.add(`${item.kind}/${item.ns}/${item.name}`)
+      }
+    } catch {
+      // An interrupted request may have deleted some items. Only report
+      // individually confirmed results and require a new scan before retry.
+    } finally {
+      const unconfirmed = selected.map(rowKey).filter(key => !removed.has(key))
+      setReport({ cluster, removed: selected.length - unconfirmed.length, unconfirmed })
+      setCleaning(false)
+      confirm(undefined)
+      setKeys([])
+      refresh()
+    }
   }
 
   const getKindTag = (kind: string) => {
@@ -79,49 +82,49 @@ const IdleResourcesPage: React.FC = () => {
     { title: '原因', dataIndex: 'reason', key: 'reason' },
   ]
 
-  const rowSelection = {
-    selectedRowKeys: selectedKeys,
-    onChange: (keys: any[]) => setSelectedKeys(keys),
-  }
-
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-        <Title level={4}>🧹 闲置资源清理</Title>
-        <Space>
-          <Select value={selectedCluster} onChange={setSelectedCluster} style={{ width: 200 }}
-            options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
-          <Button icon={<ReloadOutlined />} onClick={fetchResources}>扫描</Button>
-          <Button danger icon={<DeleteOutlined />} onClick={handleClean}
-            disabled={selectedKeys.length === 0} loading={cleaning}>
-            清理选中 ({selectedKeys.length})
-          </Button>
-        </Space>
-      </div>
-
-      <Alert
-        message="闲置资源说明"
-        description="自动扫描已完成的 Job、未引用的 ConfigMap、未绑定的 PVC、无后端的 Service、已完成的 Pod 等闲置资源。"
-        type="info"
-        showIcon
-        style={{ marginBottom: 16 }}
-      />
-
-      <Card
-        title={`扫描结果 (共 ${resources.length} 个闲置资源)`}
-      >
-        {resources.length === 0 ? (
-          <Empty description="未发现闲置资源，集群状态良好！" />
-        ) : (
-          <Table
-            rowSelection={rowSelection}
-            columns={columns}
-            dataSource={resources.map(r => ({ ...r, key: `${r.kind}/${r.namespace}/${r.name}` }))}
-            loading={loading}
-            size="small"
-          />
-        )}
-      </Card>
+      {scope.header('🧹 闲置资源清理', (
+        <>
+          <Button icon={<ReloadOutlined />} disabled={cleaning} loading={loading}
+            onClick={() => { setReport(undefined); refresh() }}>扫描</Button>
+          {canClean && (
+            <Button danger icon={<DeleteOutlined />} disabled={!selected.length || loading}
+              loading={cleaning} onClick={() => confirm(keys)}>清理选中 ({selected.length})</Button>
+          )}
+        </>
+      ))}
+      {report && report.cluster === scope.id && (
+        <Alert showIcon type={report.unconfirmed.length ? 'warning' : 'success'}
+          message={`已提交删除 ${report.removed} 项，未确认 ${report.unconfirmed.length} 项`}
+          description={report.unconfirmed.length ? `请重新核对 ${report.unconfirmed.join('、')} 的状态。` : undefined} />
+      )}
+      {notice}
+      {resources && (
+        <>
+          <Alert type="info" showIcon message="扫描结果仅供排查。请核对工作负载引用、存储和备份后再决定是否清理。"
+            style={{ marginBottom: 16 }} />
+          <Card title={`扫描结果 (共 ${resources.length} 个候选资源)`}>
+            {!resources.length ? <Empty description="本次扫描未发现候选资源" /> : (
+              <Table
+                rowKey={rowKey}
+                rowSelection={canClean ? { selectedRowKeys: keys, onChange: setKeys } : undefined}
+                columns={columns}
+                dataSource={resources}
+                pagination={{ onChange: () => setKeys([]) }}
+                size="small"
+              />
+            )}
+          </Card>
+        </>
+      )}
+      {canClean && !!selected.length && confirmation === keys && (
+        <Modal open title="确认清理选中资源？" okText="确认删除" okType="danger" cancelText="取消"
+          confirmLoading={cleaning} onOk={handleClean} onCancel={() => { if (!cleaning) confirm(undefined) }}>
+          <p>集群 {scope.cluster?.display_name || scope.cluster?.name}。删除后可能中断服务或永久丢失数据。</p>
+          {selected.map(item => <p key={rowKey(item)}>{rowKey(item)}</p>)}
+        </Modal>
+      )}
     </div>
   )
 }

@@ -53,6 +53,11 @@ const WorkloadPods: React.FC = () => {
   useEffect(() => {
     sequence.current++
     setPods([])
+    setSelectedPod(null)
+    setCreateModalVisible(false)
+    setLogVisible(false)
+    setFileManagerVisible(false)
+    setTerminalVisible(false)
     if (selectedCluster) void fetchPods()
   }, [selectedCluster, selectedNamespace])
 
@@ -74,6 +79,10 @@ const WorkloadPods: React.FC = () => {
   usePolling(fetchPods, hasTerminatingResource(pods), { interval: 3000 })
 
   const handleCreate = async (values: any) => {
+    if (!selectedCluster || !namespaces.includes(values.namespace)) {
+      message.warning('请重新选择可用的集群和命名空间')
+      return
+    }
     try {
       await createPod(selectedCluster, {
         namespace: values.namespace,
@@ -188,7 +197,11 @@ const WorkloadPods: React.FC = () => {
           <Select value={selectedNamespace || undefined} onChange={setSelectedNamespace} style={{ width: 150 }} placeholder="所有命名空间" allowClear options={namespaces.map(ns => ({ label: ns, value: ns }))} />
           <Input placeholder="搜索..." prefix={<SearchOutlined />} value={searchText} onChange={(e) => setSearchText(e.target.value)} style={{ width: 200 }} />
           <Button icon={<SyncOutlined />} onClick={fetchPods}>刷新</Button>
-          {canCreate && <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalVisible(true)}>创建</Button>}
+          {canCreate && <Button type="primary" disabled={!namespaces.length} icon={<PlusOutlined />} onClick={() => {
+            createForm.resetFields()
+            createForm.setFieldValue('namespace', selectedNamespace || (namespaces.length === 1 ? namespaces[0] : undefined))
+            setCreateModalVisible(true)
+          }}>创建</Button>}
         </Space>
       </div>
 

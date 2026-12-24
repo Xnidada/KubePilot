@@ -44,6 +44,7 @@ function controls(name, role) {
     '../stores/auth': auth,
     '../../stores/auth': auth,
     '../../api/workload': {},
+    '../../components/deploymentLabels': loadSource('components/deploymentLabels.ts'),
     '../api/request': {},
     '../../hooks/useWorkloadScope': { useWorkloadScope: () => ({
       selectedCluster: 7, selectedNamespace: 'qa', namespaces: ['qa'], clusters: [],

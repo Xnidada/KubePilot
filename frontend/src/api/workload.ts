@@ -336,7 +336,7 @@ export const getPods = (clusterId: number, namespace?: string) => {
 }
 
 export const createPod = (clusterId: number, data: any) => {
-  return post(`/clusters/${clusterId}/workloads/pods`, data)
+  return post(`/clusters/${clusterId}/workloads/pods`, data, { params: { ns: data.namespace } })
 }
 
 export const getPodLogs = (clusterId: number, namespace: string, name: string, tail?: number) => {
@@ -363,7 +363,7 @@ export const getDeploymentServices = (clusterId: number, namespace: string, name
 }
 
 export const createService = (clusterId: number, data: any) => {
-  return post(`/clusters/${clusterId}/workloads/services`, data)
+  return post(`/clusters/${clusterId}/workloads/services`, data, { params: { ns: data.namespace } })
 }
 
 export const updateService = (clusterId: number, namespace: string, name: string, data: any) => {

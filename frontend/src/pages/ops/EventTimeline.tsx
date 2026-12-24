@@ -1,53 +1,33 @@
-import { useState, useEffect } from 'react'
+import { useCallback, useState } from 'react'
 import {
   Card, Button, Space, Typography, Select, Tag, Timeline, Row, Col, Statistic, Empty
 } from 'antd'
 import {
   ReloadOutlined, WarningOutlined, CheckCircleOutlined, ClockCircleOutlined
 } from '@ant-design/icons'
-import { getClusterList, Cluster } from '../../api/cluster'
-import { getNamespaceNames } from '../../api/workload'
-import { getEventTimeline, TimelineEvent } from '../../api/ops'
+import { useMonitorQuery, useMonitorScope } from '../../hooks/useMonitoring'
+import { getEventTimeline } from '../../api/ops'
 
-const { Title, Text } = Typography
+const { Text } = Typography
 
 const EventTimelinePage: React.FC = () => {
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [namespaces, setNamespaces] = useState<string[]>([])
-  const [selectedNamespace, setSelectedNamespace] = useState<string>('')
-  const [hours, setHours] = useState<number>(24)
-  const [events, setEvents] = useState<TimelineEvent[]>([])
-  const [warningCount, setWarningCount] = useState(0)
-  const [loading, setLoading] = useState(false)
-
-  useEffect(() => { fetchClusters() }, [])
-  useEffect(() => { if (selectedCluster) { fetchNamespaces(); fetchEvents() } }, [selectedCluster, selectedNamespace, hours])
-
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data?.length > 0) setSelectedCluster(res.data[0].id)
-    } catch (e) { console.error(e) }
-  }
-
-  const fetchNamespaces = async () => {
-    try {
-      const res = await getNamespaceNames(selectedCluster)
-      setNamespaces(res.data || [])
-    } catch (e) { console.error(e) }
-  }
-
-  const fetchEvents = async () => {
-    setLoading(true)
-    try {
-      const res = await getEventTimeline(selectedCluster, selectedNamespace || undefined, hours)
-      setEvents(res.data.events || [])
-      setWarningCount(res.data.warning_count || 0)
-    } catch (e) { console.error(e) }
-    finally { setLoading(false) }
-  }
+  const scope = useMonitorScope('events', 'filter')
+  const [hours, setHours] = useState(24)
+  const load = useCallback(async (id: number) =>
+    (await getEventTimeline(id, scope.namespace, hours)).data, [scope.namespace, hours])
+  const { data, loading, refresh, notice } = useMonitorQuery(scope.id, load, '无法读取事件时间线')
+  const header = scope.header('📅 事件时间线', (
+    <>
+      <Select aria-label="事件时间范围" value={hours} onChange={setHours} style={{ width: 135 }}
+        options={[1, 6, 12, 24, 72, 168].map(value => ({
+          label: value <= 24 ? `最近 ${value} 小时` : `最近 ${value / 24} 天`, value,
+        }))} />
+      <Button icon={<ReloadOutlined />} loading={loading} onClick={refresh}>刷新</Button>
+    </>
+  ))
+  if (!data) return <>{header}{notice}</>
+  const events = data.events || []
+  const warningCount = data.warning_count
 
   const getTimelineDot = (type: string) => {
     if (type === 'Warning') {
@@ -62,26 +42,7 @@ const EventTimelinePage: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-        <Title level={4}>📅 事件时间线</Title>
-        <Space>
-          <Select value={selectedCluster} onChange={setSelectedCluster} style={{ width: 200 }}
-            options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
-          <Select value={selectedNamespace} onChange={setSelectedNamespace} style={{ width: 150 }}
-            placeholder="所有命名空间" allowClear
-            options={namespaces.map(ns => ({ label: ns, value: ns }))} />
-          <Select value={hours} onChange={setHours} style={{ width: 120 }}
-            options={[
-              { label: '最近 1 小时', value: 1 },
-              { label: '最近 6 小时', value: 6 },
-              { label: '最近 12 小时', value: 12 },
-              { label: '最近 24 小时', value: 24 },
-              { label: '最近 3 天', value: 72 },
-              { label: '最近 7 天', value: 168 },
-            ]} />
-          <Button icon={<ReloadOutlined />} onClick={fetchEvents}>刷新</Button>
-        </Space>
-      </div>
+      {header}
 
       {/* 统计卡片 */}
       <Row gutter={16} style={{ marginBottom: 16 }}>
@@ -104,7 +65,7 @@ const EventTimelinePage: React.FC = () => {
         </Col>
       </Row>
 
-      <Card title="事件时间线" loading={loading}>
+      <Card title={events.length > 100 ? "事件时间线（显示最新 100 条）" : "事件时间线"}>
         {events.length === 0 ? (
           <Empty description="暂无事件" />
         ) : (

@@ -1308,6 +1308,9 @@ func (h *Handler) CreatePod(c *gin.Context) {
 		response.BadRequest(c, "invalid request: "+err.Error())
 		return
 	}
+	if !authz.EnsureScope(c, "pods", "create", uint(clusterID), req.Namespace) {
+		return
+	}
 
 	client, err := k8s.Manager.GetClient(uint(clusterID))
 	if err != nil {
@@ -1450,32 +1453,26 @@ func (h *Handler) GetService(c *gin.Context) {
 		return
 	}
 
-	type ServicePortInfo struct {
-		Name       string `json:"name"`
-		Port       int32  `json:"port"`
-		TargetPort int32  `json:"target_port"`
-		NodePort   int32  `json:"node_port,omitempty"`
-		Protocol   string `json:"protocol"`
-	}
-
-	ports := make([]ServicePortInfo, 0)
+	ports := make([]servicePortEdit, 0, len(service.Spec.Ports))
 	for _, p := range service.Spec.Ports {
-		ports = append(ports, ServicePortInfo{
+		ports = append(ports, servicePortEdit{
 			Name:       p.Name,
 			Port:       p.Port,
-			TargetPort: p.TargetPort.IntVal,
+			TargetPort: p.TargetPort,
 			NodePort:   p.NodePort,
 			Protocol:   string(p.Protocol),
 		})
 	}
 
 	result := map[string]interface{}{
-		"name":       service.Name,
-		"namespace":  service.Namespace,
-		"type":       string(service.Spec.Type),
-		"cluster_ip": service.Spec.ClusterIP,
-		"selector":   service.Spec.Selector,
-		"ports":      ports,
+		"uid":              service.UID,
+		"resource_version": service.ResourceVersion,
+		"name":             service.Name,
+		"namespace":        service.Namespace,
+		"type":             string(service.Spec.Type),
+		"cluster_ip":       service.Spec.ClusterIP,
+		"selector":         service.Spec.Selector,
+		"ports":            ports,
 	}
 
 	response.Success(c, result)
@@ -1583,6 +1580,9 @@ func (h *Handler) CreateService(c *gin.Context) {
 		response.BadRequest(c, "invalid request: "+err.Error())
 		return
 	}
+	if !authz.EnsureScope(c, "services", "create", uint(clusterID), req.Namespace) {
+		return
+	}
 
 	client, err := k8s.Manager.GetClient(uint(clusterID))
 	if err != nil {
@@ -1630,6 +1630,16 @@ func (h *Handler) CreateService(c *gin.Context) {
 	response.Created(c, result)
 }
 
+// The editor posts the same fields it receives. Older API clients also use
+// Kubernetes camelCase port names.
+type servicePortEdit struct {
+	Name       string             `json:"name"`
+	Port       int32              `json:"port"`
+	TargetPort intstr.IntOrString `json:"target_port"`
+	NodePort   int32              `json:"node_port,omitempty"`
+	Protocol   string             `json:"protocol"`
+}
+
 func (h *Handler) UpdateService(c *gin.Context) {
 	clusterID, err := strconv.ParseUint(c.Param("id"), 10, 32)
 	if err != nil {
@@ -1640,13 +1650,13 @@ func (h *Handler) UpdateService(c *gin.Context) {
 	name := c.Param("name")
 
 	var req struct {
-		Type  string `json:"type"`
-		Ports []struct {
-			Name       string `json:"name"`
-			Port       int32  `json:"port"`
-			TargetPort int32  `json:"targetPort"`
-			NodePort   int32  `json:"nodePort"`
-			Protocol   string `json:"protocol"`
+		Type            string `json:"type"`
+		UID             string `json:"uid"`
+		ResourceVersion string `json:"resource_version"`
+		Ports           []struct {
+			servicePortEdit
+			Target *intstr.IntOrString `json:"targetPort"`
+			Node   *int32              `json:"nodePort"`
 		} `json:"ports"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -1667,6 +1677,11 @@ func (h *Handler) UpdateService(c *gin.Context) {
 		return
 	}
 
+	if service.DeletionTimestamp != nil || req.UID != "" && req.UID != string(service.UID) ||
+		req.ResourceVersion != "" && req.ResourceVersion != service.ResourceVersion {
+		response.Error(c, 409, "Service 已变化，请重新打开后核对")
+		return
+	}
 	// 更新类型
 	if req.Type != "" {
 		service.Spec.Type = corev1.ServiceType(req.Type)
@@ -1676,21 +1691,35 @@ func (h *Handler) UpdateService(c *gin.Context) {
 	if req.Ports != nil {
 		svcPorts := make([]corev1.ServicePort, 0)
 		for i, p := range req.Ports {
+			if p.Target != nil {
+				p.TargetPort = *p.Target
+			}
+			if p.Node != nil {
+				p.NodePort = *p.Node
+			}
 			portName := p.Name
-			if portName == "" {
+			if portName == "" && len(req.Ports) > 1 {
 				portName = "port-" + strconv.Itoa(i)
 			}
 			protocol := corev1.ProtocolTCP
 			if p.Protocol == "UDP" {
 				protocol = corev1.ProtocolUDP
+			} else if p.Protocol == "SCTP" {
+				protocol = corev1.ProtocolSCTP
 			}
 			svcPort := corev1.ServicePort{
 				Name:       portName,
 				Port:       p.Port,
-				TargetPort: intstr.FromInt(int(p.TargetPort)),
+				TargetPort: p.TargetPort,
 				Protocol:   protocol,
 			}
-			if p.NodePort > 0 {
+			for _, previous := range service.Spec.Ports {
+				if previous.Name == p.Name && previous.Protocol == protocol {
+					svcPort.AppProtocol = previous.AppProtocol
+					break
+				}
+			}
+			if p.NodePort > 0 && service.Spec.Type != corev1.ServiceTypeClusterIP {
 				svcPort.NodePort = p.NodePort
 			}
 			svcPorts = append(svcPorts, svcPort)

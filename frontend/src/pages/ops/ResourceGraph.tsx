@@ -1,77 +1,33 @@
-import { useState, useEffect, useRef, memo } from 'react'
+import { useCallback, memo } from 'react'
 import {
-  Card, Button, Space, Typography, Select, message, Tag, Empty, Row, Col
+  Card, Button, Space, Typography, Tag, Empty, Row, Col
 } from 'antd'
 import {
   ReloadOutlined
 } from '@ant-design/icons'
-import { getClusterList, Cluster } from '../../api/cluster'
-import { getNamespaceNames } from '../../api/workload'
+import { useMonitorQuery, useMonitorScope } from '../../hooks/useMonitoring'
 import { getResourceGraph, ResourceGraph as ResourceGraphType } from '../../api/ops'
 
-const { Title, Text } = Typography
+const { Text } = Typography
 
 const ResourceGraphPage: React.FC = () => {
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [namespaces, setNamespaces] = useState<string[]>([])
-  const [selectedNamespace, setSelectedNamespace] = useState<string>('')
-  const [graph, setGraph] = useState<ResourceGraphType | null>(null)
-  const requestID = useRef(0)
-
-  useEffect(() => { fetchClusters() }, [])
-  useEffect(() => {
-    if (!selectedCluster) return
-    let active = true
-    getNamespaceNames(selectedCluster).then(res => {
-      if (active) setNamespaces(res.data || [])
-    }).catch(console.error)
-    return () => { active = false }
-  }, [selectedCluster])
-  useEffect(() => {
-    if (selectedCluster) fetchGraph()
-    return () => { requestID.current++ }
-  }, [selectedCluster, selectedNamespace])
-
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data?.length > 0) setSelectedCluster(res.data[0].id)
-    } catch (e) { console.error(e) }
-  }
-
-  const fetchGraph = async () => {
-    const id = ++requestID.current
-    try {
-      const res = await getResourceGraph(selectedCluster, selectedNamespace || undefined)
-      if (requestID.current === id) {
-        setGraph({ nodes: res.data?.nodes ?? [], edges: res.data?.edges ?? [] })
-      }
-    } catch {
-      if (requestID.current === id) message.error('获取资源图失败')
-    }
-  }
+  const scope = useMonitorScope('operations', 'filter')
+  const load = useCallback(async (id: number) => {
+    const { data } = await getResourceGraph(id, scope.namespace)
+    return { nodes: data.nodes || [], edges: data.edges || [] }
+  }, [scope.namespace])
+  const { data: graph, loading, refresh, notice } = useMonitorQuery(scope.id, load, '无法读取资源依赖图')
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-        <Title level={4}>🔗 资源依赖图</Title>
-        <Space>
-          <Select value={selectedCluster} onChange={setSelectedCluster} style={{ width: 200 }}
-            options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
-          <Select value={selectedNamespace} onChange={setSelectedNamespace} style={{ width: 150 }}
-            placeholder="所有命名空间" allowClear
-            options={namespaces.map(ns => ({ label: ns, value: ns }))} />
-          <Button icon={<ReloadOutlined />} onClick={fetchGraph}>刷新</Button>
-        </Space>
-      </div>
-
-      {!graph || graph.nodes.length === 0 ? (
-        <Card><Empty description="暂无资源数据" /></Card>
+      {scope.header('🔗 资源依赖图',
+        <Button icon={<ReloadOutlined />} loading={loading} onClick={refresh}>刷新</Button>)}
+      {notice}
+      {graph && (graph.nodes.length === 0 ? (
+        <Card><Empty description="当前范围内未查到资源依赖" /></Card>
       ) : (
         <GraphResults graph={graph} />
-      )}
+      ))}
     </div>
   )
 }
@@ -88,7 +44,10 @@ const GraphResults = memo(function GraphResults({ graph }: { graph: ResourceGrap
   }
 
   const getStatusTag = (status: string) => {
-    if (status.includes('/') && status.includes('0')) return <Tag color="error">{status}</Tag>
+    if (/^\d+\/\d+$/.test(status)) {
+      const [ready, desired] = status.split('/').map(Number)
+      return <Tag color={!desired ? 'default' : ready === desired ? 'success' : 'warning'}>{status}</Tag>
+    }
     if (status === 'Running' || status === 'Ready') return <Tag color="success">{status}</Tag>
     if (status === 'Pending') return <Tag color="processing">{status}</Tag>
     if (status === 'Failed') return <Tag color="error">{status}</Tag>

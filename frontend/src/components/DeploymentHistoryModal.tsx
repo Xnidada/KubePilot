@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Alert, Modal, Table, Tag, Button, Space, Typography } from 'antd'
 import { RollbackOutlined } from '@ant-design/icons'
 import { getDeploymentHistory, rollbackDeployment } from '../api/workload'
@@ -17,32 +17,46 @@ interface HistoryProps {
   namespace: string
   name: string
   onSuccess: () => void
+  active?: boolean
+  refreshKey?: string
 }
 
-export function History({ clusterId, namespace, name, onSuccess }: HistoryProps) {
+export function History({ clusterId, namespace, name, onSuccess, active = true, refreshKey }: HistoryProps) {
   const allowed = useAuthStore((s) => s.hasPermission('deployments', 'execute'))
   const [list, setList] = useState<Revision[]>([])
   const [current, setCurrent] = useState('')
   const [expected, setExpected] = useState<{ uid: string; generation: number }>()
   const [busy, setBusy] = useState(false)
+  const [loadError, setLoadError] = useState('')
   const [watch, setWatch] = useState<{ generation: number; images: string; revision: number }>()
   const [notice, setNotice] = useState<{ kind: 'error' | 'success' | 'warning' | 'info'; text: string }>()
-  const load = useCallback(async () => {
-    setBusy(true)
-    try {
-      const { data } = await getDeploymentHistory(clusterId, namespace, name)
-      setList(data.revisions || [])
-      setCurrent(data.current_revision || '')
-      setExpected({ uid: data.uid, generation: data.generation })
-    } catch (e) {
-      setNotice({ kind: 'error', text: errorText(e) })
-    } finally {
-      setBusy(false)
-    }
-  }, [clusterId, namespace, name])
   useEffect(() => {
+    // Tabs stay mounted in the background. Let rollback verification finish
+    // independently and fetch history once the visible detail is up to date.
+    if (!active || watch) return
+    let cancelled = false
+    setBusy(true)
+    setLoadError('')
+    const load = async () => {
+      try {
+        const { data } = await getDeploymentHistory(clusterId, namespace, name)
+        if (cancelled) return
+        setList(data.revisions || [])
+        setCurrent(data.current_revision || '')
+        setExpected({ uid: data.uid, generation: data.generation })
+      } catch (e) {
+        if (cancelled) return
+        setList([])
+        setCurrent('')
+        setExpected(undefined)
+        setLoadError(errorText(e))
+      } finally {
+        if (!cancelled) setBusy(false)
+      }
+    }
     void load()
-  }, [load])
+    return () => { cancelled = true }
+  }, [clusterId, namespace, name, active, refreshKey, watch])
 
   useEffect(() => {
     if (!watch) return
@@ -74,7 +88,6 @@ export function History({ clusterId, namespace, name, onSuccess }: HistoryProps)
           return
         }
         setWatch(undefined)
-        void load()
         onSuccess()
       } catch (e) {
         if (active) {
@@ -88,7 +101,7 @@ export function History({ clusterId, namespace, name, onSuccess }: HistoryProps)
       active = false
       window.clearTimeout(timer)
     }
-  }, [watch, clusterId, namespace, name, load, onSuccess])
+  }, [watch, clusterId, namespace, name, onSuccess])
 
   const confirm = (v: Revision) =>
     Modal.confirm({
@@ -125,9 +138,10 @@ export function History({ clusterId, namespace, name, onSuccess }: HistoryProps)
         message="时间为实例模板首次创建时间。回退可能复用旧模板并生成新版本号，不会恢复外部数据。"
       />
       {notice && <Alert type={notice.kind} showIcon message={notice.text} />}
+      {loadError && <Alert type="error" showIcon message={loadError} />}
       <Table<Revision>
         size="small"
-        loading={busy}
+        loading={!active || busy}
         rowKey="revision"
         dataSource={list}
         pagination={{ pageSize: 8, hideOnSinglePage: true }}
@@ -163,7 +177,7 @@ export function History({ clusterId, namespace, name, onSuccess }: HistoryProps)
                 <Button
                   size="small"
                   icon={<RollbackOutlined />}
-                  disabled={!!watch || !current || !r.revision}
+                  disabled={!active || busy || !!watch || !current || !r.revision}
                   onClick={() => confirm(r)}
                 >
                   回退

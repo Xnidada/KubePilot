@@ -128,6 +128,9 @@ func (h *Handler) CreateConfigMap(c *gin.Context) {
 		response.BadRequest(c, "invalid request: "+err.Error())
 		return
 	}
+	if !authz.EnsureScope(c, "configmaps", "create", uint(clusterID), req.Namespace) {
+		return
+	}
 
 	client, err := k8s.Manager.GetClient(uint(clusterID))
 	if err != nil {
@@ -165,8 +168,10 @@ func (h *Handler) UpdateConfigMap(c *gin.Context) {
 	name := c.Param("name")
 
 	var req struct {
-		Data   map[string]string `json:"data"`
-		Labels map[string]string `json:"labels"`
+		Data            map[string]string `json:"data"`
+		Labels          map[string]string `json:"labels"`
+		UID             string            `json:"uid"`
+		ResourceVersion string            `json:"resource_version"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request: "+err.Error())
@@ -186,6 +191,11 @@ func (h *Handler) UpdateConfigMap(c *gin.Context) {
 		return
 	}
 
+	if cm.DeletionTimestamp != nil || req.UID != "" && req.UID != string(cm.UID) ||
+		req.ResourceVersion != "" && req.ResourceVersion != cm.ResourceVersion {
+		response.Error(c, 409, "ConfigMap 已变化，请重新打开后核对")
+		return
+	}
 	if req.Data != nil {
 		cm.Data = req.Data
 	}

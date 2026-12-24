@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { Card, Row, Col, Statistic, Typography, Select, Table, Tag, Badge } from 'antd'
+import { useCallback } from 'react'
+import { Card, Row, Col, Statistic, Alert, Button, Table, Tag, Badge, Spin } from 'antd'
 import {
   AlertOutlined,
   CheckCircleOutlined,
@@ -7,67 +7,28 @@ import {
   CloudServerOutlined,
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { getClusterList, Cluster, getClusterInfo, ClusterInfo } from '../../api/cluster'
+import { getClusterInfo } from '../../api/cluster'
+import { useMonitorQuery, useMonitorScope } from '../../hooks/useMonitoring'
+import { useAuthStore } from '../../stores/auth'
 import { getEvents, Event, getNodes, Node } from '../../api/workload'
 
-const { Title } = Typography
+const clusterSummary = async (id: number) => (await getClusterInfo(id)).data
+const clusterNodes = async (id: number) => (await getNodes(id)).data || []
 
 const MonitorOverview: React.FC = () => {
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [clusterInfo, setClusterInfo] = useState<ClusterInfo | null>(null)
-  const [events, setEvents] = useState<Event[]>([])
-  const [nodes, setNodes] = useState<Node[]>([])
-
-  useEffect(() => {
-    fetchClusters()
-  }, [])
-
-  useEffect(() => {
-    if (selectedCluster) {
-      fetchClusterInfo()
-      fetchEvents()
-      fetchNodes()
-    }
-  }, [selectedCluster])
-
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data && res.data.length > 0) {
-        setSelectedCluster(res.data[0].id)
-      }
-    } catch (error) {
-      console.error('Failed to fetch clusters:', error)
-    }
-  }
-
-  const fetchClusterInfo = async () => {
-    try {
-      const res = await getClusterInfo(selectedCluster)
-      setClusterInfo(res.data)
-    } catch (error) {
-      console.error('Failed to fetch cluster info:', error)
-    }
-  }
-
-  const fetchEvents = async () => {
-    try {
-      const res = await getEvents(selectedCluster)
-      setEvents(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch events:', error)
-    }
-  }
-
-  const fetchNodes = async () => {
-    try {
-      const res = await getNodes(selectedCluster)
-      setNodes(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch nodes:', error)
-    }
+  const scope = useMonitorScope('events', 'events')
+  const canReadInfo = useAuthStore(s => s.hasPermission('clusters'))
+  const canReadNodes = useAuthStore(s => s.hasPermission('nodes'))
+  const info = useMonitorQuery(scope.wide && canReadInfo ? scope.id : undefined, clusterSummary, '无法读取集群信息')
+  const nodes = useMonitorQuery(scope.wide && canReadNodes ? scope.id : undefined, clusterNodes, '无法读取节点列表')
+  const loadEvents = useCallback(async (id: number) =>
+    (await getEvents(id, scope.namespace)).data || [], [scope.namespace])
+  const events = useMonitorQuery(scope.loadingSpaces ? undefined : scope.id, loadEvents, '无法读取事件')
+  const busy = scope.loadingSpaces || events.loading || info.loading || nodes.loading
+  const refresh = () => {
+    events.refresh()
+    info.refresh()
+    nodes.refresh()
   }
 
   const getEventTypeTag = (type: string) => {
@@ -164,86 +125,63 @@ const MonitorOverview: React.FC = () => {
     },
   ]
 
-  const readyNodes = nodes.filter((n) => n.status === 'Ready').length
-  const warningEvents = events.filter((e) => e.type === 'Warning').length
+  const readyNodes = nodes.data?.filter(n => n.status === 'Ready').length
+  const warnings = events.data?.filter(e => e.type === 'Warning').length
+  const header = scope.header('监控告警', <Button onClick={refresh} loading={busy}>刷新</Button>)
+  if (!scope.id) return header
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-        <Title level={4}>监控告警</Title>
-        <Select
-          value={selectedCluster}
-          onChange={setSelectedCluster}
-          style={{ width: 200 }}
-          placeholder="选择集群"
-          options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
-        />
-      </div>
-
-      <Row gutter={[24, 24]}>
-        <Col xs={24} sm={12} lg={6}>
-          <Card>
-            <Statistic
-              title="节点总数"
-              value={clusterInfo?.node_count || 0}
-              prefix={<CloudServerOutlined style={{ color: '#1890ff' }} />}
-            />
-          </Card>
-        </Col>
-        <Col xs={24} sm={12} lg={6}>
-          <Card>
-            <Statistic
-              title="健康节点"
-              value={readyNodes}
-              prefix={<CheckCircleOutlined style={{ color: '#52c41a' }} />}
-              suffix={`/ ${nodes.length}`}
-            />
-          </Card>
-        </Col>
-        <Col xs={24} sm={12} lg={6}>
-          <Card>
-            <Statistic
-              title="CPU 容量"
-              value={clusterInfo?.cpu_capacity || '-'}
-              prefix={<ArrowUpOutlined style={{ color: '#1890ff' }} />}
-            />
-          </Card>
-        </Col>
-        <Col xs={24} sm={12} lg={6}>
-          <Card>
-            <Statistic
-              title="警告事件"
-              value={warningEvents}
-              prefix={<AlertOutlined style={{ color: warningEvents > 0 ? '#faad14' : '#52c41a' }} />}
-              valueStyle={{ color: warningEvents > 0 ? '#faad14' : '#52c41a' }}
-            />
-          </Card>
-        </Col>
+      {header}
+      {!scope.wide && (
+        <Alert type="info" showIcon message="仅显示已授权空间的事件。查看节点和集群容量需要集群级授权。" />
+      )}
+      {busy && <Spin />}
+      {info.failed && info.notice}
+      {nodes.failed && nodes.notice}
+      {events.failed && events.notice}
+      <Row gutter={[24, 24]} style={{ marginTop: 16 }}>
+        {info.data && (
+          <Col xs={24} sm={12} lg={6}>
+            <Card><Statistic title="节点总数" value={info.data.node_count} prefix={<CloudServerOutlined />} /></Card>
+          </Col>
+        )}
+        {nodes.data && (
+          <Col xs={24} sm={12} lg={6}>
+            <Card><Statistic title="健康节点" value={readyNodes} suffix={`/ ${nodes.data.length}`} prefix={<CheckCircleOutlined />} /></Card>
+          </Col>
+        )}
+        {info.data && (
+          <Col xs={24} sm={12} lg={6}>
+            <Card><Statistic title="CPU 容量" value={info.data.cpu_capacity || '—'} prefix={<ArrowUpOutlined />} /></Card>
+          </Col>
+        )}
+        {warnings !== undefined && (
+          <Col xs={24} sm={12} lg={6}>
+            <Card>
+              <Statistic title="警告事件" value={warnings} prefix={<AlertOutlined />}
+                valueStyle={{ color: warnings > 0 ? '#faad14' : '#52c41a' }} />
+            </Card>
+          </Col>
+        )}
       </Row>
-
       <Row gutter={[24, 24]} style={{ marginTop: 24 }}>
-        <Col xs={24} lg={12}>
-          <Card title={`节点列表 (${nodes.length})`}>
-            <Table
-              columns={nodeColumns}
-              dataSource={nodes}
-              rowKey="name"
-              pagination={false}
-              size="small"
-            />
-          </Card>
-        </Col>
-        <Col xs={24} lg={12}>
-          <Card title={`最近事件 (${events.length})`}>
-            <Table
-              columns={eventColumns}
-              dataSource={events.slice(0, 20)}
-              rowKey={(record, index) => `${record.object}-${index}`}
-              pagination={false}
-              size="small"
-            />
-          </Card>
-        </Col>
+        {nodes.data && (
+          <Col xs={24} lg={events.data ? 12 : 24}>
+            <Card title={`节点列表 (${nodes.data.length})`}>
+              <Table columns={nodeColumns} dataSource={nodes.data} rowKey="name" pagination={false} />
+            </Card>
+          </Col>
+        )}
+        {events.data && (
+          <Col xs={24} lg={nodes.data ? 12 : 24}>
+            <Card title={`最近事件 (${events.data.length})`}>
+              <Table columns={eventColumns} dataSource={events.data}
+                rowKey={(record, index) => `${record.namespace}/${record.object}-${index}`}
+                pagination={{ pageSize: 20, hideOnSinglePage: true }} />
+            </Card>
+          </Col>
+        )}
       </Row>
     </div>
   )

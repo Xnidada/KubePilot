@@ -1,41 +1,22 @@
-import { useState, useEffect } from 'react'
 import {
-  Card, Button, Space, Typography, Select, Tag, Table, Progress, Row, Col
+  Card, Button, Typography, Tag, Table, Progress, Row, Col
 } from 'antd'
 import {
   ReloadOutlined
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { getClusterList, Cluster } from '../../api/cluster'
+import { useMonitorQuery, useMonitorScope } from '../../hooks/useMonitoring'
 import { getNodePressure, NodePressure } from '../../api/ops'
 
-const { Title, Text } = Typography
+const { Text } = Typography
+const loadNodes = async (id: number) => (await getNodePressure(id)).data || []
 
 const NodePressurePage: React.FC = () => {
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [nodes, setNodes] = useState<NodePressure[]>([])
-  const [loading, setLoading] = useState(false)
-
-  useEffect(() => { fetchClusters() }, [])
-  useEffect(() => { if (selectedCluster) fetchNodes() }, [selectedCluster])
-
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data?.length > 0) setSelectedCluster(res.data[0].id)
-    } catch (e) { console.error(e) }
-  }
-
-  const fetchNodes = async () => {
-    setLoading(true)
-    try {
-      const res = await getNodePressure(selectedCluster)
-      setNodes(res.data || [])
-    } catch (e) { console.error(e) }
-    finally { setLoading(false) }
-  }
+  const scope = useMonitorScope('nodes')
+  const { data: nodes, loading, refresh, notice } = useMonitorQuery(scope.id, loadNodes, '无法读取节点压力')
+  const header = scope.header('🖥️ 节点压力可视化',
+    <Button icon={<ReloadOutlined />} loading={loading} onClick={refresh}>刷新</Button>)
+  if (!nodes) return <>{header}{notice}</>
 
   const getPressureTag = (level: string) => {
     const map: Record<string, { color: string; text: string }> = {
@@ -44,7 +25,7 @@ const NodePressurePage: React.FC = () => {
       medium: { color: 'processing', text: '中' },
       low: { color: 'success', text: '低' },
     }
-    const cfg = map[level] || map.low
+    const cfg = map[level] || { color: 'default', text: '未知' }
     return <Tag color={cfg.color}>{cfg.text}</Tag>
   }
 
@@ -104,14 +85,7 @@ const NodePressurePage: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-        <Title level={4}>🖥️ 节点压力可视化</Title>
-        <Space>
-          <Select value={selectedCluster} onChange={setSelectedCluster} style={{ width: 200 }}
-            options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
-          <Button icon={<ReloadOutlined />} onClick={fetchNodes}>刷新</Button>
-        </Space>
-      </div>
+      {header}
 
       {/* 概览卡片 */}
       <Row gutter={16} style={{ marginBottom: 16 }}>

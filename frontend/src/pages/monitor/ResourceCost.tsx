@@ -1,14 +1,15 @@
 import { useState, useEffect } from 'react'
 import {
-  Card, Table, Button, Space, Typography, Select, Row, Col, Statistic, Progress,
+  Card, Table, Button, Typography, Select, Row, Col, Statistic, Progress,
   Modal, Form, InputNumber, message
 } from 'antd'
 import { ReloadOutlined, SettingOutlined, DollarOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { getClusterList, Cluster } from '../../api/cluster'
+import { useMonitorQuery, useMonitorScope } from '../../hooks/useMonitoring'
+import { useAuthStore } from '../../stores/auth'
 import { get, post } from '../../api/request'
 
-const { Title, Text } = Typography
+const { Text } = Typography
 
 interface NamespaceCost {
   namespace: string
@@ -27,61 +28,53 @@ interface CostConfig {
   currency: string
 }
 
+interface CostAnalysis {
+  namespaces: NamespaceCost[]
+  total_cost: number
+  currency: string
+  config: CostConfig
+}
+
+const loadCosts = async (id: number) => (await get<{ data: CostAnalysis }>(`/clusters/${id}/cost/analysis`)).data
+
 const ResourceCost: React.FC = () => {
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [costs, setCosts] = useState<NamespaceCost[]>([])
-  const [totalCost, setTotalCost] = useState(0)
-  const [currency, setCurrency] = useState('USD')
-  const [loading, setLoading] = useState(false)
-  const [configModalVisible, setConfigModalVisible] = useState(false)
-  const [form] = Form.useForm()
+  const scope = useMonitorScope('cost')
+  const canEdit = useAuthStore(s => s.hasPermission('cost', 'edit'))
+  const { data, refresh, loading, notice } = useMonitorQuery(scope.id, loadCosts, '无法读取成本分析')
+  const [editing, setEditing] = useState<number>()
+  const [saving, setSaving] = useState(false)
+  const [form] = Form.useForm<CostConfig>()
 
-  useEffect(() => { fetchClusters() }, [])
-  useEffect(() => { if (selectedCluster) { fetchCosts(); fetchConfig() } }, [selectedCluster])
-
-  const fetchClusters = async () => {
+  useEffect(() => { setEditing(undefined) }, [scope.id, canEdit])
+  const handleSaveConfig = async (values: CostConfig) => {
+    if (!canEdit || !editing || editing !== scope.id || saving) return
+    setSaving(true)
     try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data?.length > 0) setSelectedCluster(res.data[0].id)
-    } catch (e) { console.error(e) }
-  }
-
-  const fetchConfig = async () => {
-    try {
-      const res = await get<{ code: number; data: CostConfig }>(`/clusters/${selectedCluster}/cost/config`)
-      if (res.data) {
-        form.setFieldsValue(res.data)
-      }
-    } catch (e) { console.error(e) }
-  }
-
-  const fetchCosts = async () => {
-    setLoading(true)
-    try {
-      const res = await get<{ code: number; data: { namespaces: NamespaceCost[]; total_cost: number; currency: string } }>(
-        `/clusters/${selectedCluster}/cost/analysis`
-      )
-      if (res.data) {
-        setCosts(res.data.namespaces || [])
-        setTotalCost(res.data.total_cost || 0)
-        setCurrency(res.data.currency || 'USD')
-      }
-    } catch (e) { console.error(e) }
-    finally { setLoading(false) }
-  }
-
-  const handleSaveConfig = async (values: any) => {
-    try {
-      await post(`/clusters/${selectedCluster}/cost/config`, values)
+      await post(`/clusters/${editing}/cost/config`, values)
       message.success('成本配置已保存')
-      setConfigModalVisible(false)
-      fetchCosts()
-    } catch (e) {
+      setEditing(undefined)
+      refresh()
+    } catch {
       message.error('保存失败')
+    } finally {
+      setSaving(false)
     }
   }
+
+  const header = scope.header('💰 资源成本分析', (
+    <>
+      {canEdit && data?.config && (
+        <Button icon={<SettingOutlined />} onClick={() => {
+          form.setFieldsValue(data.config)
+          setEditing(scope.id)
+        }}>成本配置</Button>
+      )}
+      <Button icon={<ReloadOutlined />} onClick={refresh} loading={loading}>刷新</Button>
+    </>
+  ))
+  if (!data) return <>{header}{notice}</>
+  const costs = data.namespaces || []
+  const { total_cost: totalCost, currency } = data
 
   const columns: ColumnsType<NamespaceCost> = [
     { title: '命名空间', dataIndex: 'namespace', key: 'namespace' },
@@ -121,17 +114,7 @@ const ResourceCost: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-        <Title level={4}>💰 资源成本分析</Title>
-        <Space>
-          <Select value={selectedCluster} onChange={setSelectedCluster} style={{ width: 200 }}
-            options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
-          <Button icon={<SettingOutlined />} onClick={() => setConfigModalVisible(true)}>
-            成本配置
-          </Button>
-          <Button icon={<ReloadOutlined />} onClick={fetchCosts}>刷新</Button>
-        </Space>
-      </div>
+      {header}
 
       <Row gutter={16} style={{ marginBottom: 16 }}>
         <Col span={8}>
@@ -167,14 +150,15 @@ const ResourceCost: React.FC = () => {
       </Row>
 
       <Card>
-        <Table columns={columns} dataSource={costs} rowKey="namespace" loading={loading} />
+        <Table columns={columns} dataSource={costs} rowKey="namespace" />
       </Card>
 
       {/* 成本配置弹窗 */}
-      <Modal
-        title="成本配置"
-        open={configModalVisible}
-        onCancel={() => setConfigModalVisible(false)}
+      {canEdit && <Modal
+        title={`成本配置 · ${scope.cluster?.display_name || scope.cluster?.name}`}
+        open={!!editing && editing === scope.id}
+        confirmLoading={saving}
+        onCancel={() => { if (!saving) setEditing(undefined) }}
         onOk={() => form.submit()}
         width={500}
       >
@@ -230,7 +214,7 @@ const ResourceCost: React.FC = () => {
             />
           </Form.Item>
         </Form>
-      </Modal>
+      </Modal>}
     </div>
   )
 }

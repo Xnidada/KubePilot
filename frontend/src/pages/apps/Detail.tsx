@@ -146,7 +146,7 @@ function quickLink(app: Details, t: Target) {
   )
 }
 
-function Panels(props: PanelProps) {
+function Panels({ refreshing, ...props }: PanelProps & { refreshing: boolean }) {
   const { app, t, refresh } = props
   const [params, setParams] = useSearchParams()
   const location = useLocation()
@@ -482,7 +482,16 @@ function Panels(props: PanelProps) {
           {
             key: 'history',
             label: '发布历史',
-            children: <History clusterId={t.cluster} namespace={t.ns} name={app.name} onSuccess={refresh} />,
+            children: (
+              <History
+                clusterId={t.cluster}
+                namespace={t.ns}
+                name={app.name}
+                onSuccess={refresh}
+                active={tab === 'history' && !refreshing}
+                refreshKey={`${app.uid}/${app.generation}/${app.revision}`}
+              />
+            ),
           },
           {
             key: 'diagnosis',
@@ -504,7 +513,10 @@ export default function Detail({ t, cluster, name }: Scope & { name: string }) {
   const [last, setLast] = useState<Date>()
   const nav = useNavigate()
   const location = useLocation()
-  const refresh = useCallback(() => bump((n) => n + 1), [])
+  const refresh = useCallback(() => {
+    loading(true)
+    bump((n) => n + 1)
+  }, [])
   const state = location.state as { uid?: string; deployed?: boolean; source?: string } | null
   const backLabel = inventoryLabel(state?.source)
   const clusterId = t.cluster,
@@ -567,7 +579,7 @@ export default function Detail({ t, cluster, name }: Scope & { name: string }) {
       ) : !app ? (
         <Spin />
       ) : (
-        <Panels app={app} t={t} cluster={cluster} refresh={refresh} />
+        <Panels app={app} t={t} cluster={cluster} refresh={refresh} refreshing={busy} />
       )}
     </>
   )

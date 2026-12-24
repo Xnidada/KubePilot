@@ -95,6 +95,13 @@ users: [{name: test, user: {}}]
 	api.GET("/clusters/:id/namespaces", clusters.GetNamespaces)
 	api.GET("/clusters/:id/workloads/deployments", workloads.ListDeployments)
 	api.GET("/clusters/:id/workloads/pods", workloads.ListPods)
+	api.POST("/clusters/:id/workloads/pods", workloads.CreatePod)
+	api.POST("/clusters/:id/workloads/services", workloads.CreateService)
+	api.GET("/clusters/:id/workloads/services/:ns/:name", workloads.GetService)
+	api.PUT("/clusters/:id/workloads/services/:ns/:name", workloads.UpdateService)
+	api.POST("/clusters/:id/workloads/configmaps", workloads.CreateConfigMap)
+	api.GET("/clusters/:id/workloads/configmaps/:ns/:name", workloads.GetConfigMap)
+	api.PUT("/clusters/:id/workloads/configmaps/:ns/:name", workloads.UpdateConfigMap)
 	api.POST("/clusters/:id/workloads/deployments/enterprise", workloads.CreateEnterpriseDeployment)
 	api.PUT("/clusters/:id/workloads/deployments/:ns/:name", workloads.UpdateDeployment)
 	api.GET("/clusters/:id/workloads/deployments/:ns/:name", workloads.GetDeployment)
@@ -247,5 +254,65 @@ users: [{name: test, user: {}}]
 		request(t, operator, http.MethodPut, detail,
 			`{"containers":[{"name":"web","image":"web:v2"}]}`, http.StatusOK)
 		checkImage("web:v2")
+	})
+
+	t.Run("namespace-config-and-service", func(t *testing.T) {
+		operator := loginAs(t, "operator", "operator")
+		viewer := loginAs(t, "viewer", "viewer")
+		for _, grant := range []model.UserCluster{
+			{UserID: operator.User.ID, ClusterID: 1, Namespace: "team-web", PermissionLevel: "write"},
+			{UserID: viewer.User.ID, ClusterID: 1, Namespace: "team-web", PermissionLevel: "read"},
+		} {
+			if err := db.Create(&grant).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		const base = "/clusters/1/workloads/"
+		request(t, operator, http.MethodPost, base+"pods?ns=team-web",
+			`{"namespace":"team-web","name":"demo","image":"web:v1"}`, http.StatusCreated)
+		request(t, operator, http.MethodPost, base+"configmaps?ns=team-web",
+			`{"namespace":"team-web","name":"settings","data":{"file":"a=1\n b=2\n","empty":""}}`, http.StatusCreated)
+		const cm = base + "configmaps/team-web/settings"
+		request(t, operator, http.MethodPut, cm,
+			`{"data":{"file":"a=1\n b=2\n","empty":"","changed":"yes"}}`, http.StatusOK)
+		var config struct{ Data corev1.ConfigMap }
+		if err := json.Unmarshal(request(t, viewer, http.MethodGet, cm, "", http.StatusOK), &config); err != nil {
+			t.Fatal(err)
+		}
+		if config.Data.Namespace != "team-web" || config.Data.Name != "settings" ||
+			!reflect.DeepEqual(config.Data.Data, map[string]string{"file": "a=1\n b=2\n", "empty": "", "changed": "yes"}) {
+			t.Fatal("config metadata or multi-line data changed")
+		}
+		request(t, operator, http.MethodPut, cm, `{"resource_version":"stale","data":{}}`, http.StatusConflict)
+		request(t, operator, http.MethodPost, base+"services?ns=team-web",
+			`{"namespace":"team-web","name":"demo","selector":{"app":"demo","zone":""},"ports":[{"port":8080,"targetPort":80}]}`, http.StatusCreated)
+		const svc = base + "services/team-web/demo"
+		verifyPort := func(target any, node float64) {
+			t.Helper()
+			var result struct {
+				Data struct {
+					Ports    []map[string]any
+					Selector map[string]string
+				}
+			}
+			if err := json.Unmarshal(request(t, viewer, http.MethodGet, svc, "", http.StatusOK), &result); err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Data.Ports) != 1 || result.Data.Ports[0]["target_port"] != target ||
+				!reflect.DeepEqual(result.Data.Selector, map[string]string{"app": "demo", "zone": ""}) {
+				t.Fatal("service port or selector did not round trip")
+			}
+			if node != 0 && result.Data.Ports[0]["node_port"] != node {
+				t.Fatal("node port changed")
+			}
+		}
+		verifyPort(float64(80), 0)
+		request(t, operator, http.MethodPut, svc,
+			`{"type":"NodePort","ports":[{"port":8081,"target_port":"http","node_port":31081}]}`, http.StatusOK)
+		verifyPort("http", 31081)
+		request(t, operator, http.MethodPut, svc,
+			`{"type":"NodePort","ports":[{"port":8081,"targetPort":80,"nodePort":31081}]}`, http.StatusOK)
+		request(t, operator, http.MethodPut, svc, `{"uid":"stale","ports":[]}`, http.StatusConflict)
+		verifyPort(float64(80), 31081)
 	})
 }

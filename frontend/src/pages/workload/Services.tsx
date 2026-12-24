@@ -8,7 +8,8 @@ import {
   SearchOutlined,
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { getServices, createService, deleteService, Service } from '../../api/workload'
+import { getServices, createService, deleteService, getServiceDetail, Service } from '../../api/workload'
+import { deploymentLabelRule, parseDeploymentLabels } from '../../components/deploymentLabels'
 import { useWorkloadScope } from '../../hooks/useWorkloadScope'
 import { useAuthStore } from '../../stores/auth'
 import { clusterName } from '../apps/scope'
@@ -17,6 +18,12 @@ import StatusTag from '../../components/StatusTag'
 import { usePolling, hasTerminatingResource } from '../../hooks/usePolling'
 
 const { Title } = Typography
+const servicePortRule = {
+  async validator(_: unknown, value: string) {
+    if (value && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 65535))
+      throw new Error('端口必须为 1 到 65535 之间的整数')
+  },
+}
 
 const WorkloadServices: React.FC = () => {
   const canCreate = useAuthStore(s => s.hasPermission('services', 'create'))
@@ -26,6 +33,7 @@ const WorkloadServices: React.FC = () => {
   const [loading, setLoading] = useState(false)
   const { clusters, selectedCluster, selectedNamespace, namespaces, setSelectedCluster, setSelectedNamespace, label } = useWorkloadScope()
   const sequence = useRef(0)
+  const editSequence = useRef(0)
 
   const [searchText, setSearchText] = useState('')
   const [createModalVisible, setCreateModalVisible] = useState(false)
@@ -36,7 +44,12 @@ const WorkloadServices: React.FC = () => {
 
   useEffect(() => {
     sequence.current++
+    editSequence.current++
     setServices([])
+    setEditModalVisible(false)
+    setCreateModalVisible(false)
+    setSelectedService(null)
+    setEditInitialValues(null)
 
     if (selectedCluster) void fetchServices()
   }, [selectedCluster, selectedNamespace])
@@ -75,16 +88,13 @@ const WorkloadServices: React.FC = () => {
   }
 
   const handleCreate = async (values: any) => {
+    if (!selectedCluster || !namespaces.includes(values.namespace)) {
+      message.warning('请重新选择可用的集群和命名空间')
+      return
+    }
     try {
-      const selector: Record<string, string> = {}
-      if (values.selector) {
-        values.selector.split(',').forEach((pair: string) => {
-          const [key, value] = pair.split('=')
-          if (key && value) {
-            selector[key.trim()] = value.trim()
-          }
-        })
-      }
+      const selector = parseDeploymentLabels(values.selector)
+      if (!selector) return
 
       await createService(selectedCluster, {
         namespace: values.namespace,
@@ -92,8 +102,8 @@ const WorkloadServices: React.FC = () => {
         type: values.type || 'ClusterIP',
         selector,
         ports: [{
-          port: parseInt(values.port),
-          targetPort: parseInt(values.targetPort),
+          port: Number(values.port),
+          targetPort: Number(values.targetPort),
           protocol: values.protocol || 'TCP',
         }],
       })
@@ -107,23 +117,13 @@ const WorkloadServices: React.FC = () => {
   }
 
   const handleEdit = async (record: Service) => {
-    setSelectedService(record)
+    const id = ++editSequence.current
     try {
-      const token = localStorage.getItem('auth-storage')
-      const authData = token ? JSON.parse(token) : null
-      const authToken = authData?.state?.token
-
-      const response = await fetch(
-        `/api/v1/clusters/${selectedCluster}/workloads/services/${record.namespace}/${record.name}`,
-        {
-          headers: { 'Authorization': `Bearer ${authToken}` },
-        }
-      )
-      const data = await response.json()
-      if (data.code === 0) {
-        setEditInitialValues(data.data)
-        setEditModalVisible(true)
-      }
+      const { data } = await getServiceDetail(selectedCluster, record.namespace, record.name)
+      if (id !== editSequence.current) return
+      setSelectedService(record)
+      setEditInitialValues(data)
+      setEditModalVisible(true)
     } catch (error) {
       console.error('Failed to fetch service details:', error)
     }
@@ -216,7 +216,11 @@ const WorkloadServices: React.FC = () => {
           <Button icon={<SyncOutlined />} onClick={fetchServices}>
             刷新
           </Button>
-          {canCreate && <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalVisible(true)}>
+          {canCreate && <Button type="primary" disabled={!namespaces.length} icon={<PlusOutlined />} onClick={() => {
+            createForm.resetFields()
+            createForm.setFieldValue('namespace', selectedNamespace || (namespaces.length === 1 ? namespaces[0] : undefined))
+            setCreateModalVisible(true)
+          }}>
             创建
           </Button>}
         </Space>
@@ -226,7 +230,7 @@ const WorkloadServices: React.FC = () => {
         <Table
           columns={canEdit || canDelete ? columns : columns.filter(column => column.key !== 'action')}
           dataSource={services}
-          rowKey="name"
+          rowKey={record => record.namespace + '/' + record.name}
           loading={loading}
         />
       </Card>
@@ -271,21 +275,21 @@ const WorkloadServices: React.FC = () => {
           <Form.Item
             name="selector"
             label="选择器"
-            rules={[{ required: true, message: '请输入选择器' }]}
+            rules={[{ required: true, whitespace: true, message: '请输入选择器' }, deploymentLabelRule]}
           >
             <Input placeholder="例如: app=nginx" />
           </Form.Item>
           <Form.Item
             name="port"
             label="服务端口"
-            rules={[{ required: true, message: '请输入服务端口' }]}
+            rules={[{ required: true, message: '请输入服务端口' }, servicePortRule]}
           >
             <Input type="number" placeholder="例如: 80" />
           </Form.Item>
           <Form.Item
             name="targetPort"
             label="目标端口"
-            rules={[{ required: true, message: '请输入目标端口' }]}
+            rules={[{ required: true, message: '请输入目标端口' }, servicePortRule]}
           >
             <Input type="number" placeholder="例如: 80" />
           </Form.Item>

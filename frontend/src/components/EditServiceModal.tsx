@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import { Modal, Form, Input, InputNumber, Select, Space, Button, message } from 'antd'
 import { PlusOutlined, MinusCircleOutlined } from '@ant-design/icons'
+import { updateService } from '../api/workload'
+import { serviceTarget } from './serviceTarget'
 
 interface EditServiceModalProps {
   visible: boolean
@@ -36,32 +38,19 @@ const EditServiceModal: React.FC<EditServiceModalProps> = ({
   const handleSubmit = async (values: any) => {
     setLoading(true)
     try {
-      const token = localStorage.getItem('auth-storage')
-      const authData = token ? JSON.parse(token) : null
-      const authToken = authData?.state?.token
-
-      const response = await fetch(`/api/v1/clusters/${clusterId}/workloads/services/${namespace}/${name}`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({
-          type: values.type,
-          ports: values.ports,
-        }),
+      await updateService(clusterId, namespace, name, {
+        type: values.type,
+        uid: initialValues.uid,
+        resource_version: initialValues.resource_version,
+        ports: values.ports.map((port: {target_port: number | string}) => ({
+          ...port, target_port: serviceTarget(port.target_port),
+        })),
       })
-
-      const data = await response.json()
-      if (data.code === 0) {
-        message.success('更新成功')
-        onSuccess()
-        onClose()
-      } else {
-        message.error(data.message || '更新失败')
-      }
-    } catch (error) {
-      message.error('更新失败')
+      message.success('更新成功')
+      onSuccess()
+      onClose()
+    } catch {
+      // The shared request handler displays API errors. Keep the form open.
     } finally {
       setLoading(false)
     }
@@ -69,7 +58,7 @@ const EditServiceModal: React.FC<EditServiceModalProps> = ({
 
   return (
     <Modal
-      title={`编辑 Service: ${name}`}
+      title={`编辑 Service · ${namespace}/${name}`}
       open={visible}
       onCancel={onClose}
       onOk={() => form.submit()}
@@ -103,7 +92,7 @@ const EditServiceModal: React.FC<EditServiceModalProps> = ({
                     <Form.Item
                       {...restField}
                       name={[name, 'port']}
-                      rules={[{ required: true }]}
+                      rules={[{ required: true }, { type: 'integer', min: 1, max: 65535 }]}
                       style={{ marginBottom: 0 }}
                     >
                       <InputNumber placeholder="服务端口" min={1} max={65535} style={{ width: 100 }} />
@@ -111,17 +100,17 @@ const EditServiceModal: React.FC<EditServiceModalProps> = ({
                     <Form.Item
                       {...restField}
                       name={[name, 'target_port']}
-                      rules={[{ required: true }]}
+                      rules={[{ required: true }, { validator: async (_, value) => { serviceTarget(value) } }]}
                       style={{ marginBottom: 0 }}
                     >
-                      <InputNumber placeholder="容器端口" min={1} max={65535} style={{ width: 100 }} />
+                      <Input placeholder="端口号或名称" style={{ width: 128 }} />
                     </Form.Item>
                     <Form.Item
                       noStyle
                       shouldUpdate={(prevValues, curValues) => prevValues.type !== curValues.type}
                     >
                       {({ getFieldValue }) => {
-                        if (getFieldValue('type') === 'NodePort') {
+                        if (['NodePort', 'LoadBalancer'].includes(getFieldValue('type'))) {
                           return (
                             <Form.Item
                               {...restField}
@@ -144,6 +133,7 @@ const EditServiceModal: React.FC<EditServiceModalProps> = ({
                       <Select style={{ width: 80 }}>
                         <Select.Option value="TCP">TCP</Select.Option>
                         <Select.Option value="UDP">UDP</Select.Option>
+                        <Select.Option value="SCTP">SCTP</Select.Option>
                       </Select>
                     </Form.Item>
                     <MinusCircleOutlined onClick={() => remove(name)} />

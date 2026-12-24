@@ -1,8 +1,8 @@
 # 仪表盘与工作负载多角色验收
 
-两轮验收覆盖导航、诊断、工作负载编辑和角色操作。第一轮用管理员账号走查界面，在模拟 Kubernetes 客户端上验证写入行为。第二轮使用三个独立账号，在同一个专用命名空间内实际创建、更新和查看应用。
+第一轮用管理员账号走查导航、诊断与工作负载编辑，在模拟 Kubernetes 客户端上验证写入行为。第二轮和第三轮分别使用独立账号与专用命名空间，验证应用发布、配置管理、服务端口和监控范围。
 
-## 独立账号复测
+## 第二轮独立账号复测
 
 三个账号分别从正常登录页登录。开发和运维账号只获测试空间的读写授权，只读账号只获该空间的读取授权。平台角色权限与空间授权同时生效。
 
@@ -25,9 +25,21 @@
 | Deployment 编辑 | 对照整数、百分比与显式零值。只改一个滚动参数时保留另一个。只改容忍项时保留空值节点选择器。验证命名端口、HTTPS、命令及 gRPC 探针往返一致 |
 | 智能诊断 | 问题诊断可选择 Pod、Deployment、Service 和 Node。从 Deployment 切换到日志问诊时只列当前空间的 Pod。切换目标清空旧 Pod 和容器名，使用已粘贴日志前提示核对 |
 
+## 第三轮配置、服务和监控复测
+
+三个账号分别在更新前后登录。更新前，运维账号创建 ConfigMap、Service 和 Pod 时均收到 HTTP 400，只读账号查看监控和运维页面时遇到 5 次 HTTP 403。更新后三个账号的 89 条业务请求全部成功，其中运维 48 条、开发 12 条、只读 29 条。
+
+| 场景 | 复测结果 |
+| --- | --- |
+| [项目空间与创建](../frontend/tests/namespacedResources.test.cjs) | 运维在指定空间创建 ConfigMap、Service 和 Pod 成功，独立 Pod 就绪 |
+| [ConfigMap 编辑](../frontend/tests/configMapData.test.cjs) | 开发和只读账号能看到正确的名称和空间，界面只提供查看操作。运维仅修改一个键后，逐字节核对其余配置，空值、空行、等号、首尾空格、末尾换行及二进制数据均保留 |
+| Service 端口 | 分别修改两个内部服务的服务端口，保留目标端口名 `http` 和数字端口 `80`。空值选择器保留，EndpointSlice 指向同一个就绪 Pod，两个服务都能返回 Nginx 欢迎页 |
+| [发布历史](../frontend/tests/historyRefresh.test.cjs) | 运维保持历史标签打开并更新镜像，当前版本自动变为 #3。切换标签并在页面内刷新后，历史与概览一致。只读账号也能看到当前 #3 和前一版 #2 |
+| [监控与运维](../frontend/tests/monitoringScope.test.cjs) | 项目账号可查看授权空间的事件。仅支持整集群查询的页面提示所需授权，避免在无数据权限时误报零值或健康。管理员另行复核整集群视图。闲置资源清理的确认与部分失败反馈仅用模拟请求验证 |
+
 ## 自动化覆盖和已知限制
 
-- 前端 72 项用例通过，生产构建成功。见[前端测试](../frontend/tests/)。
+- 第三轮前端 95 项用例通过，生产构建成功。见[前端测试](../frontend/tests/)。
 - Go 常规测试含子用例 289 项通过。另在独立 PostgreSQL 测试库补跑角色登录与数据库集成测试，并在恢复副本上验证升级。见[跨角色操作](../internal/router/workload_targets_test.go)、[批量目标](../internal/handler/workload/batch_identity_test.go)和[编辑往返](../internal/handler/workload/deployment_roundtrip_test.go)。
 - 本轮未运行 `TestApplicationLifecycleOnCluster` 和 `TestCatalogOnCluster`。这两个独立用例的运行条件见[应用中心验收](application-acceptance.md)。
 - **历史入口缓存仍可复现。** 部分既有 Chrome 会话访问 `/` 时仍加载旧版。可直接访问 `/dashboard` 或使用带版本参数的首页。复查时应核对浏览器实际加载的入口脚本。

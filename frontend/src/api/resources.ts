@@ -9,13 +9,24 @@ export interface ConfigMap {
   age: string
 }
 
+export interface ConfigMapDetail {
+  metadata: {
+    name: string
+    namespace: string
+    uid: string
+    resourceVersion: string
+  }
+  data?: Record<string, string>
+  binaryData?: Record<string, string>
+}
+
 export const getConfigMaps = (clusterId: number, namespace?: string) => {
   const params = namespace ? { ns: namespace } : {}
   return get<{ code: number; data: ConfigMap[] }>(`/clusters/${clusterId}/workloads/configmaps`, { params })
 }
 
 export const getConfigMap = (clusterId: number, namespace: string, name: string) => {
-  return get<{ code: number; data: any }>(`/clusters/${clusterId}/workloads/configmaps/${namespace}/${name}`)
+  return get<{ code: number; data: ConfigMapDetail }>(`/clusters/${clusterId}/workloads/configmaps/${namespace}/${name}`)
 }
 
 export const createConfigMap = (clusterId: number, data: {
@@ -24,11 +35,13 @@ export const createConfigMap = (clusterId: number, data: {
   data: Record<string, string>
   labels?: Record<string, string>
 }) => {
-  return post(`/clusters/${clusterId}/workloads/configmaps`, data)
+  return post(`/clusters/${clusterId}/workloads/configmaps`, data, { params: { ns: data.namespace } })
 }
 
 export const updateConfigMap = (clusterId: number, namespace: string, name: string, data: {
   data: Record<string, string>
+  uid: string
+  resource_version: string
   labels?: Record<string, string>
 }) => {
   return put(`/clusters/${clusterId}/workloads/configmaps/${namespace}/${name}`, data)
