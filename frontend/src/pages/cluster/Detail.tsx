@@ -10,11 +10,13 @@ import {
 import type { ColumnsType } from 'antd/es/table'
 import { getClusterDetail, getClusterInfo, healthCheckCluster, Cluster, ClusterNode } from '../../api/cluster'
 import NodeShell from '../../components/NodeShell'
+import { useAuthStore } from '../../stores/auth'
 
 const { Title } = Typography
 
 const ClusterDetail: React.FC = () => {
   const { id } = useParams<{ id: string }>()
+  const canOpenShell = useAuthStore(s => s.hasPermission('nodes', 'admin'))
   const navigate = useNavigate()
   const [cluster, setCluster] = useState<Cluster | null>(null)
   const [nodes, setNodes] = useState<ClusterNode[]>([])
@@ -97,6 +99,7 @@ const ClusterDetail: React.FC = () => {
     { title: 'Kubelet', dataIndex: 'kubelet_ver', key: 'kubelet_ver' },
     {
       title: '操作', key: 'action', width: 100,
+      hidden: !canOpenShell,
       render: (_, record) => (
         <Tooltip title="节点终端">
           <Button

@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from 'react'
-import { Row, Col, Card, Statistic, Table, Tag, Typography, Space, Progress, Button } from 'antd'
+import { Alert, Row, Col, Card, Statistic, Table, Tag, Typography, Space, Progress, Button } from 'antd'
 import {
   ClusterOutlined,
   CloudServerOutlined,
@@ -12,7 +12,9 @@ import {
 import type { ColumnsType } from 'antd/es/table'
 import { useNavigate } from 'react-router-dom'
 import { getClusterList, Cluster } from '../../api/cluster'
-import { getClusterOverview, ClusterOverview } from '../../api/metrics'
+import type { ClusterOverview } from '../../api/metrics'
+import { useAuthStore } from '../../stores/auth'
+import { dashboardResources } from './resources'
 import { listModules, ModuleStatus } from '../../api/modules'
 import { useInterval } from '../../hooks/useInterval'
 import { moduleHomePath } from '../../constants/modules'
@@ -23,12 +25,19 @@ const MODULE_REFRESH_MS = 20000
 
 const Dashboard: React.FC = () => {
   const navigate = useNavigate()
-  const [clusterTotal,setClusterTotal] = useState(0)
+  const [clusterTotal, setClusterTotal] = useState<number>()
   const [clusters, setClusters] = useState<Cluster[]>([])
-  const [overview, setOverview] = useState<ClusterOverview | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
+  const [overview, setOverview] = useState<Partial<ClusterOverview>>()
+  const [loading, setLoading] = useState(true)
+  const [failure, setFailure] = useState('')
+  const [revision, setRevision] = useState(0)
   const [modules, setModules] = useState<ModuleStatus[]>([])
+  const canViewClusters = useAuthStore(s => s.hasPermission('clusters'))
+  const canViewDeployments = useAuthStore(s => s.hasPermission('deployments'))
+  const canViewPods = useAuthStore(s => s.hasPermission('pods'))
+  const canViewMetrics = useAuthStore(s => s.hasPermission('metrics'))
+  const selected = clusters[0]
+  const fullMetrics = canViewMetrics && selected?.cluster_wide === true
 
   const fetchModules = useCallback(async () => {
     try {
@@ -40,42 +49,42 @@ const Dashboard: React.FC = () => {
   }, [])
 
   useEffect(() => {
-    fetchClusters()
     fetchModules()
   }, [fetchModules])
 
   useInterval(fetchModules, MODULE_REFRESH_MS, true)
 
   useEffect(() => {
-    if (selectedCluster) {
-      fetchOverview()
-    }
-  }, [selectedCluster])
-
-  const fetchClusters = async () => {
+    let active = true
     setLoading(true)
-    try {
-      const res = await getClusterList(1, 5)
-      setClusters(res.data || [])
-      setClusterTotal(res.total ?? res.data?.length ?? 0)
-      if (res.data && res.data.length > 0) {
-        setSelectedCluster(res.data[0].id)
+    setFailure('')
+    setOverview(undefined)
+    setClusters([])
+    setClusterTotal(undefined)
+    getClusterList(1, 5).then(async res => {
+      if (!active) return
+      const list = res.data || []
+      setClusters(list)
+      setClusterTotal(res.total ?? list.length)
+      const first = list[0]
+      if (!first) return
+      try {
+        const data = await dashboardResources(first.id, {
+          metrics: canViewMetrics && first.cluster_wide === true,
+          deployments: canViewDeployments,
+          pods: canViewPods,
+        })
+        if (active) setOverview(data)
+      } catch {
+        if (active) setFailure('暂时无法读取资源统计，请重试。')
       }
-    } catch (error) {
-      console.error('Failed to fetch clusters:', error)
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const fetchOverview = async () => {
-    try {
-      const res = await getClusterOverview(selectedCluster)
-      setOverview(res.data)
-    } catch (error) {
-      console.error('Failed to fetch overview:', error)
-    }
-  }
+    }).catch(() => {
+      if (active) setFailure('暂时无法读取授权环境，请重试。')
+    }).finally(() => {
+      if (active) setLoading(false)
+    })
+    return () => { active = false }
+  }, [revision, canViewMetrics, canViewDeployments, canViewPods])
 
   const enabledMods = modules.filter((m) => m.enabled)
   const unhealthy = enabledMods.filter((m) => !m.healthy)
@@ -137,10 +146,11 @@ const Dashboard: React.FC = () => {
     <div>
       <Space wrap style={{marginBottom: 18}}>
         <Title level={4} style={{margin:0}}>仪表盘</Title>
-        <Button type="primary" onClick={()=>navigate('/apps')}>进入应用中心</Button>
-        {selectedCluster > 0 && <Text type="secondary">资源统计来自 {clusters.find(c=>c.id===selectedCluster)?.name}</Text>}
-        {!loading && !clusterTotal && <Text>暂无可用环境，请接入集群或联系管理员开通授权。</Text>}
+        {canViewDeployments && <Button type="primary" onClick={()=>navigate('/apps')}>进入应用中心</Button>}
+        {selected && <Text type="secondary">{selected.display_name || selected.name} · {fullMetrics ? '集群统计' : '仅统计已授权的工作负载'}</Text>}
+        {!loading && clusterTotal === 0 && <Text>暂无可用环境，请接入集群或联系管理员开通授权。</Text>}
       </Space>
+      {failure && <Alert type="warning" showIcon message={failure} action={<Button onClick={() => setRevision(v => v + 1)}>重试</Button>} />}
 
       {enabledMods.length > 0 && (
         <Card
@@ -194,7 +204,7 @@ const Dashboard: React.FC = () => {
           <Card hoverable>
             <Statistic
               title="集群总数"
-              value={clusterTotal}
+              value={clusterTotal ?? '—'}
               prefix={<ClusterOutlined style={{ color: '#1890ff' }} />}
             />
           </Card>
@@ -203,7 +213,7 @@ const Dashboard: React.FC = () => {
           <Card hoverable>
             <Statistic
               title="Deployment"
-              value={overview?.deployment_count || 0}
+              value={overview?.deployment_count ?? '—'}
               prefix={<CloudServerOutlined style={{ color: '#52c41a' }} />}
             />
           </Card>
@@ -212,9 +222,9 @@ const Dashboard: React.FC = () => {
           <Card hoverable>
             <Statistic
               title="Pod 总数"
-              value={overview?.pod_count || 0}
+              value={overview?.pod_count ?? '—'}
               prefix={<CloudServerOutlined style={{ color: '#722ed1' }} />}
-              suffix={overview ? <Text type="secondary" style={{ fontSize: 14 }}>/ {overview.pod_running} 运行中</Text> : null}
+              suffix={overview?.pod_running !== undefined ? <Text type="secondary" style={{ fontSize: 14 }}>/ {overview.pod_running} 运行中</Text> : null}
             />
           </Card>
         </Col>
@@ -222,9 +232,9 @@ const Dashboard: React.FC = () => {
           <Card hoverable>
             <Statistic
               title="CPU 分配率"
-              value={overview?.cpu_allocated_percent || 0}
-              precision={1}
-              suffix="%"
+              value={overview?.cpu_allocated_percent ?? '—'}
+              precision={overview?.cpu_allocated_percent === undefined ? undefined : 1}
+              suffix={overview?.cpu_allocated_percent === undefined ? undefined : '%'}
               prefix={<AlertOutlined style={{ color: (overview?.cpu_allocated_percent || 0) > 80 ? '#ff4d4f' : '#52c41a' }} />}
               valueStyle={{ color: (overview?.cpu_allocated_percent || 0) > 80 ? '#ff4d4f' : '#52c41a' }}
             />
@@ -236,7 +246,7 @@ const Dashboard: React.FC = () => {
         <Col xs={24} lg={16}>
           <Card title="集群列表" loading={loading}>
             <Table
-              columns={columns}
+              columns={canViewClusters ? columns : columns.slice(0, 2)}
               dataSource={clusters}
               rowKey="id"
               pagination={false}
@@ -245,13 +255,17 @@ const Dashboard: React.FC = () => {
           </Card>
         </Col>
         <Col xs={24} lg={8}>
-          <Card title="资源使用">
-            <Space direction="vertical" style={{ width: '100%' }} size="large">
+          <Card title="资源使用" loading={loading}>
+            {!fullMetrics || overview?.cpu_allocated_percent === undefined || overview.memory_allocated_percent === undefined ? (
+              <Text type="secondary">
+                {selected && !fullMetrics ? '查看 CPU 和内存分配率需要集群级指标权限。' : '暂无可用的资源统计。'}
+              </Text>
+            ) : <Space direction="vertical" style={{ width: '100%' }} size="large">
               <div>
                 <Text>CPU 分配率</Text>
                 <Progress
-                  percent={overview?.cpu_allocated_percent || 0}
-                  status={overview && overview.cpu_allocated_percent > 80 ? 'exception' : 'active'}
+                  percent={overview.cpu_allocated_percent}
+                  status={overview.cpu_allocated_percent > 80 ? 'exception' : 'active'}
                   format={(percent) => `${percent?.toFixed(1)}%`}
                 />
                 <Text type="secondary" style={{ fontSize: 12 }}>
@@ -261,8 +275,8 @@ const Dashboard: React.FC = () => {
               <div>
                 <Text>内存分配率</Text>
                 <Progress
-                  percent={overview?.memory_allocated_percent || 0}
-                  status={overview && overview.memory_allocated_percent > 80 ? 'exception' : 'active'}
+                  percent={overview.memory_allocated_percent}
+                  status={overview.memory_allocated_percent > 80 ? 'exception' : 'active'}
                   format={(percent) => `${percent?.toFixed(1)}%`}
                 />
                 <Text type="secondary" style={{ fontSize: 12 }}>
@@ -279,7 +293,7 @@ const Dashboard: React.FC = () => {
                   </Space>
                 </div>
               </div>
-            </Space>
+            </Space>}
           </Card>
         </Col>
       </Row>

@@ -1,4 +1,6 @@
 import DeploymentContainerFields from './DeploymentContainerFields'
+import { deploymentLabelRule, editedScheduling, parseDeploymentLabels } from './deploymentLabels'
+import { editedProbe, parseRollingValue, rollingRule } from './deploymentEdit'
 import { useEffect, useState, useRef } from 'react'
 import {
   Modal,
@@ -151,24 +153,12 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
   const submit=async(values:any)=>{
     setLoading(true)
     try {
-      const convertTagsToObject = (tags: string): Record<string, string> | undefined => {
-        if (!tags) return undefined
-        const result: Record<string, string> = {}
-        tags.split(',').forEach((pair: string) => {
-          const [key, value] = pair.split('=')
-          if (key && value) {
-            result[key.trim()] = value.trim()
-          }
-        })
-        return Object.keys(result).length > 0 ? result : undefined
-      }
-
       const request: any = {
         replicas: values.replicas,
         confirm_stop: values.replicas===0,
-        labels: convertTagsToObject(values.labels),
-        max_surge: values.max_surge,
-        max_unavailable: values.max_unavailable,
+        labels: parseDeploymentLabels(values.labels),
+        max_surge: parseRollingValue(values.max_surge),
+        max_unavailable: parseRollingValue(values.max_unavailable),
         containers: (values.containers || []).map((c: any) => ({
           name: c.name,
           image: c.image,
@@ -197,30 +187,8 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
             sub_path: m.sub_path,
             read_only: m.read_only,
           })),
-          liveness_probe: c.liveness_probe_enabled ? {
-            probe_type: c.liveness_probe_type || 'http',
-            http_get: (!c.liveness_probe_type || c.liveness_probe_type === 'http') ? {
-              path: c.liveness_http_path || '/',
-              port: c.liveness_http_port || 8080,
-            } : undefined,
-            tcp_socket: c.liveness_probe_type === 'tcp' ? {
-              port: c.liveness_tcp_port || 8080,
-            } : undefined,
-            initial_delay_seconds: c.liveness_initial_delay || 0,
-            period_seconds: c.liveness_period || 10,
-          } : undefined,
-          readiness_probe: c.readiness_probe_enabled ? {
-            probe_type: c.readiness_probe_type || 'http',
-            http_get: (!c.readiness_probe_type || c.readiness_probe_type === 'http') ? {
-              path: c.readiness_http_path || '/',
-              port: c.readiness_http_port || 8080,
-            } : undefined,
-            tcp_socket: c.readiness_probe_type === 'tcp' ? {
-              port: c.readiness_tcp_port || 8080,
-            } : undefined,
-            initial_delay_seconds: c.readiness_initial_delay || 0,
-            period_seconds: c.readiness_period || 10,
-          } : undefined,
+          liveness_probe: editedProbe(c, 'liveness', original.current?.containers.find(old => old.name === c.name)?.liveness_probe),
+          readiness_probe: editedProbe(c, 'readiness', original.current?.containers.find(old => old.name === c.name)?.readiness_probe),
         })),
         volumes: (values.volumes || []).map((v: any) => ({
           name: v.name,
@@ -231,15 +199,7 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
           secret: v.type === 'secret' ? v.secret_name : undefined,
           empty_dir: v.type === 'emptydir' ? { size_limit: v.empty_dir_size } : undefined,
         })),
-        scheduling: {
-          node_selector: convertTagsToObject(values.node_selector),
-          tolerations: (values.tolerations || []).map((t: any) => ({
-            key: t.key,
-            operator: t.operator,
-            value: t.value,
-            effect: t.effect,
-          })),
-        },
+        scheduling: editedScheduling(dirty.current, original.current?.node_selector, values),
         advanced: {
           service_account_name: values.service_account_name,
           termination_grace_period_seconds: values.termination_grace_period,
@@ -270,7 +230,6 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
       for(const field of ['replicas','labels','containers','volumes','max_surge','max_unavailable']){
         if(!edited.has(field))delete request[field]
       }
-      if(!edited.has('node_selector')&&!edited.has('tolerations'))delete request.scheduling
       if(!['service_account_name','termination_grace_period','dns_policy','host_network','restart_policy'].some(k=>edited.has(k)))delete request.advanced
       await updateDeployment(clusterId, namespace, name, request)
       message.info('更新已提交，请确认新版本就绪和访问状态')
@@ -307,19 +266,19 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
               </Form.Item>
             </Col>
           </Row>
-          <Form.Item name="labels" label="标签">
+          <Form.Item name="labels" label="标签" rules={[deploymentLabelRule]}>
             <Input placeholder="例如: env=prod,team=backend" />
           </Form.Item>
           <Divider orientation="left">滚动更新策略</Divider>
           <Row gutter={24}>
             <Col span={12}>
-              <Form.Item name="max_surge" label="最大超出数">
-                <InputNumber min={0} style={{ width: '100%' }} placeholder="默认 1" />
+              <Form.Item name="max_surge" label="最大超出数" rules={[rollingRule]}>
+                <Input placeholder="实例数或百分比，如 1 或 25%" />
               </Form.Item>
             </Col>
             <Col span={12}>
-              <Form.Item name="max_unavailable" label="最大不可用数">
-                <InputNumber min={0} style={{ width: '100%' }} placeholder="默认 0" />
+              <Form.Item name="max_unavailable" label="最大不可用数" rules={[rollingRule]}>
+                <Input placeholder="实例数或百分比，如 0 或 25%" />
               </Form.Item>
             </Col>
           </Row>
@@ -459,7 +418,7 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
                     )}
                   </Form.List>
 
-                  <DeploymentContainerFields index={name}/>
+                  <DeploymentContainerFields index={name} existing={original.current?.containers} />
                 </Card>
               ))}
               <Button type="dashed" onClick={() => add()} block icon={<PlusOutlined />}>
@@ -640,7 +599,7 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
       label: '调度配置',
       children: (
         <>
-          <Form.Item name="node_selector" label="节点选择器">
+          <Form.Item name="node_selector" label="节点选择器" rules={[deploymentLabelRule]}>
             <Input placeholder="例如: kubernetes.io/os=linux" />
           </Form.Item>
 

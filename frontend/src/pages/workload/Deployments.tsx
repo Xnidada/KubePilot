@@ -15,37 +15,46 @@ import {
 import type { ColumnsType } from 'antd/es/table'
 import { getDeployments, createDeployment, scaleDeployment, deleteDeployment, Deployment, batchOperation } from '../../api/workload'
 import { useWorkloadScope } from '../../hooks/useWorkloadScope'
+import { useAuthStore } from '../../stores/auth'
 import { clusterName, appPath } from '../apps/scope'
 import EditDeploymentModal from '../../components/EditDeploymentModal'
 import DeploymentHistoryModal from '../../components/DeploymentHistoryModal'
 import YAMLEditor from '../../components/YAMLEditor'
 import StatusTag from '../../components/StatusTag'
 import { usePolling, hasTerminatingResource } from '../../hooks/usePolling'
+import { useBatchSelection, workloadRowKey } from './useBatchSelection'
 
 const { Title, Text } = Typography
 
 const WorkloadDeployments: React.FC = () => {
   const navigate = useNavigate()
+  const canView = useAuthStore(s => s.hasPermission('deployments', 'view'))
+  const canCreate = useAuthStore(s => s.hasPermission('deployments', 'create'))
+  const canEdit = useAuthStore(s => s.hasPermission('deployments', 'edit'))
+  const canScale = useAuthStore(s => s.hasPermission('deployments', 'execute'))
+  const canDelete = useAuthStore(s => s.hasPermission('deployments', 'delete'))
+  const canBatch = useAuthStore(s => s.hasPermission('operations', 'execute'))
   const [deployments, setDeployments] = useState<Deployment[]>([])
   const [loading, setLoading] = useState(false)
   const { clusters, selectedCluster, selectedNamespace, namespaces, setSelectedCluster, setSelectedNamespace, query, label } = useWorkloadScope()
   const sequence = useRef(0)
 
-  const [searchText, setSearchText] = useState('')
+  const {
+    searchText, setSearchText, dataSource, pagination,
+    selectedRows, selectedRowKeys, setSelectedRowKeys, isSelectionCurrent,
+  } = useBatchSelection(deployments, selectedCluster, selectedNamespace, loading || !canBatch)
   const [scaleModalVisible, setScaleModalVisible] = useState(false)
   const [editModalVisible, setEditModalVisible] = useState(false)
   const [historyModalVisible, setHistoryModalVisible] = useState(false)
   const [yamlModalVisible, setYamlModalVisible] = useState(false)
   const [createModalVisible, setCreateModalVisible] = useState(false)
   const [selectedDeployment, setSelectedDeployment] = useState<Deployment | null>(null)
-  const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([])
   const [form] = Form.useForm()
   const [createForm] = Form.useForm()
 
   useEffect(() => {
     sequence.current++
     setDeployments([])
-    setSelectedRowKeys([])
     setSelectedDeployment(null);setScaleModalVisible(false);setHistoryModalVisible(false);setEditModalVisible(false);setYamlModalVisible(false)
     if (selectedCluster) void fetchDeployments()
   }, [selectedCluster, selectedNamespace])
@@ -58,6 +67,7 @@ const WorkloadDeployments: React.FC = () => {
       const res = await getDeployments(selectedCluster, selectedNamespace || undefined)
       if (sequence.current === request) setDeployments(res.data || [])
     } catch (error) {
+      if (sequence.current === request) setSelectedRowKeys([])
       console.error('Failed to fetch deployments:', error)
     } finally {
       if (sequence.current === request) setLoading(false)
@@ -133,16 +143,19 @@ const WorkloadDeployments: React.FC = () => {
       okText: '删除',
       okType: 'danger',
       onOk: async () => {
-        const resources = selectedRowKeys.map(key => {
-          const [namespace, name] = key.split('/')
-          return { kind: 'Deployment', name, namespace }
-        })
+        if (!isSelectionCurrent()) {
+          message.warning('列表或选择已变化，请重新确认批量操作')
+          return
+        }
+        const resources = selectedRows.map(({ namespace, name, uid }) => ({ kind: 'Deployment', name, namespace, uid }))
         try {
           const {data} = await batchOperation({ cluster_id: selectedCluster, resources, action: 'delete' })
           if(data.failed) Modal.warning({title:'部分操作失败',content:data.results.filter(v=>v.status==='failed').map(v=><p key={v.ns+'/'+v.name}>{v.ns}/{v.name}</p>)})
           else message.info(`已提交删除 ${data.success} 个 Deployment`)
-          setSelectedRowKeys([])
-          fetchDeployments()
+          if (isSelectionCurrent()) {
+            setSelectedRowKeys([])
+            fetchDeployments()
+          }
         } catch (e) {
           message.error('批量删除失败')
         }
@@ -159,16 +172,19 @@ const WorkloadDeployments: React.FC = () => {
       title: '批量重启',
       content: <div>{label} · 重启可能短暂中断以下应用。{selectedRowKeys.map(key=><p key={key}>{key}</p>)}</div>,
       onOk: async () => {
-        const resources = selectedRowKeys.map(key => {
-          const [namespace, name] = key.split('/')
-          return { kind: 'Deployment', name, namespace }
-        })
+        if (!isSelectionCurrent()) {
+          message.warning('列表或选择已变化，请重新确认批量操作')
+          return
+        }
+        const resources = selectedRows.map(({ namespace, name, uid }) => ({ kind: 'Deployment', name, namespace, uid }))
         try {
           const {data} = await batchOperation({ cluster_id: selectedCluster, resources, action: 'restart' })
           if(data.failed) Modal.warning({title:'部分操作失败',content:data.results.filter(v=>v.status==='failed').map(v=><p key={v.ns+'/'+v.name}>{v.ns}/{v.name}</p>)})
           else message.info(`已提交重启 ${data.success} 个 Deployment`)
-          setSelectedRowKeys([])
-          fetchDeployments()
+          if (isSelectionCurrent()) {
+            setSelectedRowKeys([])
+            fetchDeployments()
+          }
         } catch (e) {
           message.error('批量重启失败')
         }
@@ -200,8 +216,6 @@ const WorkloadDeployments: React.FC = () => {
       render: (_,r) => <Button type="link" onClick={()=>navigate(appPath({cluster:selectedCluster,ns:r.namespace},r.name))}>{r.name}</Button>,
       dataIndex: 'name',
       key: 'name',
-      filteredValue: searchText ? [searchText] : null,
-      onFilter: (value, record) => record.name.includes(value as string),
     },
     {
       title: '命名空间',
@@ -261,21 +275,21 @@ const WorkloadDeployments: React.FC = () => {
       width: 200,
       render: (_, record) => (
         <Space size="small">
-          <Tooltip title="伸缩">
+          {canScale && <Tooltip title="伸缩">
             <Button type="link" icon={<ColumnHeightOutlined />} onClick={() => handleScale(record)} />
-          </Tooltip>
-          <Tooltip title="历史">
+          </Tooltip>}
+          {canView && <Tooltip title="历史">
             <Button type="link" icon={<HistoryOutlined />} onClick={() => handleHistory(record)} />
-          </Tooltip>
-          <Tooltip title="编辑">
+          </Tooltip>}
+          {canEdit && <Tooltip title="编辑">
             <Button type="link" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
-          </Tooltip>
-          <Tooltip title="YAML">
+          </Tooltip>}
+          {canView && <Tooltip title="YAML">
             <Button type="link" icon={<CodeOutlined />} onClick={() => { setSelectedDeployment(record); setYamlModalVisible(true) }} />
-          </Tooltip>
-          <Tooltip title="删除">
+          </Tooltip>}
+          {canDelete && <Tooltip title="删除">
             <Button type="link" danger icon={<DeleteOutlined />} onClick={() => handleDelete(record)} />
-          </Tooltip>
+          </Tooltip>}
         </Space>
       ),
     },
@@ -311,19 +325,19 @@ const WorkloadDeployments: React.FC = () => {
           <Button icon={<SyncOutlined />} onClick={fetchDeployments}>
             刷新
           </Button>
-          <Button type="primary" disabled={!selectedCluster} icon={<PlusOutlined />} onClick={() => navigate('/workloads/deployments/create?'+query)}>
+          {canCreate && <Button type="primary" disabled={!selectedCluster} icon={<PlusOutlined />} onClick={() => navigate('/workloads/deployments/create?'+query)}>
             创建
-          </Button>
+          </Button>}
         </Space>
       </div>
 
       {/* 批量操作栏 */}
-      {selectedRowKeys.length > 0 && (
+      {canBatch && selectedRowKeys.length > 0 && (
         <Card style={{ marginBottom: 16 }}>
           <Space>
             <Text strong>已选择 {selectedRowKeys.length} 项</Text>
-            <Button icon={<ReloadOutlined />} onClick={handleBatchRestart}>批量重启</Button>
-            <Button danger icon={<DeleteOutlined />} onClick={handleBatchDelete}>批量删除</Button>
+            <Button disabled={loading} icon={<ReloadOutlined />} onClick={handleBatchRestart}>批量重启</Button>
+            <Button disabled={loading} danger icon={<DeleteOutlined />} onClick={handleBatchDelete}>批量删除</Button>
             <Button type="link" onClick={() => setSelectedRowKeys([])}>取消选择</Button>
           </Space>
         </Card>
@@ -332,19 +346,20 @@ const WorkloadDeployments: React.FC = () => {
       <Card>
         <Table
           columns={columns}
-          dataSource={deployments}
-          rowKey={(r) => `${r.namespace}/${r.name}`}
+          dataSource={dataSource}
+          pagination={pagination}
+          rowKey={workloadRowKey}
           loading={loading}
-          rowSelection={{
+          rowSelection={canBatch ? {
             selectedRowKeys,
-            onChange: (keys: any[]) => setSelectedRowKeys(keys),
-          }}
+            onChange: setSelectedRowKeys,
+          } : undefined}
         />
       </Card>
 
       <Modal
         title="伸缩 Deployment"
-        open={scaleModalVisible}
+        open={canScale && scaleModalVisible}
         onCancel={() => {
           setScaleModalVisible(false)
           form.resetFields()
@@ -367,7 +382,7 @@ const WorkloadDeployments: React.FC = () => {
 
       <Modal
         title="创建 Deployment"
-        open={createModalVisible}
+        open={canCreate && createModalVisible}
         onCancel={() => {
           setCreateModalVisible(false)
           createForm.resetFields()
@@ -409,7 +424,7 @@ const WorkloadDeployments: React.FC = () => {
         </Form>
       </Modal>
 
-      {selectedDeployment && (
+      {canEdit && selectedDeployment && (
         <EditDeploymentModal
           visible={editModalVisible}
           onClose={() => {
@@ -423,7 +438,7 @@ const WorkloadDeployments: React.FC = () => {
         />
       )}
 
-      {selectedDeployment && (
+      {canView && selectedDeployment && (
         <DeploymentHistoryModal
           visible={historyModalVisible}
           onClose={() => {
@@ -437,7 +452,7 @@ const WorkloadDeployments: React.FC = () => {
         />
       )}
 
-      {selectedDeployment && (
+      {canView && selectedDeployment && (
         <YAMLEditor
           visible={yamlModalVisible}
           onClose={() => {

@@ -28,6 +28,7 @@ func SetupAuthorizer(db *gorm.DB, extra ...func(*authz.Registry) error) (*authz.
 func registerAPIPolicies(registry *authz.Registry) {
 	appcenter.RegisterPolicies(registry)
 	registry.MustRegister("GET", "/api/v1/profile", authz.Policy{AuthenticatedOnly: true})
+	registry.MustRegister("GET", "/api/v1/profile/workload-targets", authz.Policy{Resource: "namespaces", Action: "view", Scope: authz.ScopePlatform})
 	registry.MustRegister("PUT", "/api/v1/profile/password", authz.Policy{AuthenticatedOnly: true})
 	registry.MustRegister("GET", "/api/v1/2fa/status", authz.Policy{AuthenticatedOnly: true})
 	registry.MustRegister("POST", "/api/v1/2fa/setup", authz.Policy{AuthenticatedOnly: true})

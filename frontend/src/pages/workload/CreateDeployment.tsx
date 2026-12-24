@@ -1,4 +1,5 @@
 import DeploymentContainerFields from '../../components/DeploymentContainerFields'
+import { deploymentLabelRule, parseDeploymentLabels } from '../../components/deploymentLabels'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
@@ -25,6 +26,7 @@ import {
 } from '@ant-design/icons'
 import { createEnterpriseDeployment, EnterpriseDeploymentRequest } from '../../api/workload'
 import { useWorkloadScope } from '../../hooks/useWorkloadScope'
+import { useAuthStore } from '../../stores/auth'
 import { appPath, clusterName } from '../apps/scope'
 
 const { Title, Text } = Typography
@@ -34,6 +36,7 @@ const CreateDeployment: React.FC = () => {
   const navigate = useNavigate()
   const [form] = Form.useForm()
   const [loading, setLoading] = useState(false)
+  const canCreateService = useAuthStore(s => s.hasPermission('services', 'create'))
   const {clusters,selectedCluster,selectedNamespace,namespaces,setSelectedCluster,query,label}=useWorkloadScope()
   const navigateBack=()=>navigate('/workloads/deployments?'+query)
   useEffect(()=>{
@@ -58,7 +61,7 @@ const CreateDeployment: React.FC = () => {
         name: values.name,
         namespace: values.namespace,
         description: values.description,
-        labels: convertTagsToObject(values.labels),
+        labels: parseDeploymentLabels(values.labels),
         replicas: values.replicas || 1,
         max_surge: values.max_surge,
         max_unavailable: values.max_unavailable,
@@ -124,7 +127,7 @@ const CreateDeployment: React.FC = () => {
           empty_dir: v.type === 'emptydir' ? { size_limit: v.empty_dir_size } : undefined,
         })),
         scheduling: {
-          node_selector: convertTagsToObject(values.node_selector),
+          node_selector: parseDeploymentLabels(values.node_selector),
           tolerations: (values.tolerations || []).map((t: any) => ({
             key: t.key,
             operator: t.operator,
@@ -132,7 +135,7 @@ const CreateDeployment: React.FC = () => {
             effect: t.effect,
           })),
         },
-        network: values.create_service ? {
+        network: canCreateService && values.create_service ? {
           create_service: true,
           service_config: {
             name: values.service_name,
@@ -168,18 +171,6 @@ const CreateDeployment: React.FC = () => {
     } finally {
       setLoading(false)
     }
-  }
-
-  const convertTagsToObject = (tags: string): Record<string, string> | undefined => {
-    if (!tags) return undefined
-    const result: Record<string, string> = {}
-    tags.split(',').forEach(pair => {
-      const [key, value] = pair.split('=')
-      if (key && value) {
-        result[key.trim()] = value.trim()
-      }
-    })
-    return Object.keys(result).length > 0 ? result : undefined
   }
 
   const items = [
@@ -233,7 +224,7 @@ const CreateDeployment: React.FC = () => {
           <Form.Item name="description" label="描述">
             <TextArea rows={2} placeholder="请输入描述" />
           </Form.Item>
-          <Form.Item name="labels" label="标签">
+          <Form.Item name="labels" label="标签" rules={[deploymentLabelRule]}>
             <Input placeholder="例如: app=nginx,env=prod" />
           </Form.Item>
           <Divider orientation="left">滚动更新策略</Divider>
@@ -579,8 +570,9 @@ const CreateDeployment: React.FC = () => {
       label: '网络配置',
       children: (
         <>
-          <Form.Item name="create_service" label="创建 Service" valuePropName="checked">
-            <Switch />
+          <Form.Item name="create_service" label="创建 Service" valuePropName="checked"
+            extra={!canCreateService && '当前角色可单独创建工作负载，网络入口需要 Service 创建权限。'}>
+            <Switch disabled={!canCreateService} />
           </Form.Item>
 
           <Form.Item
@@ -672,7 +664,7 @@ const CreateDeployment: React.FC = () => {
       label: '调度配置',
       children: (
         <>
-          <Form.Item name="node_selector" label="节点选择器">
+          <Form.Item name="node_selector" label="节点选择器" rules={[deploymentLabelRule]}>
             <Input placeholder="例如: kubernetes.io/os=linux,node-role.kubernetes.io/worker=" />
           </Form.Item>
 

@@ -11,6 +11,7 @@ import { NetworkPanel, Visit } from './Network'
 import { State, Ask, useFeature } from './Shared'
 import { browserPort, website, reachHint, findings } from './logic'
 import { type Scope, paramsFor, errorText } from './scope'
+import { inventoryLabel } from './inventory'
 
 function Instances({ app, t }: PanelProps) {
   const nav = useNavigate()
@@ -148,6 +149,7 @@ function quickLink(app: Details, t: Target) {
 function Panels(props: PanelProps) {
   const { app, t, refresh } = props
   const [params, setParams] = useSearchParams()
+  const location = useLocation()
   const nav = useNavigate()
   const can = useAuthStore((s) => s.hasPermission)
   const ai = useFeature('aiops', 'aiops', 'execute')
@@ -163,7 +165,7 @@ function Panels(props: PanelProps) {
     }
     const copy = new URLSearchParams(params)
     copy.set('tab', key === 'update' ? 'overview' : key)
-    setParams(copy, { replace: true })
+    setParams(copy, { replace: true, state: location.state })
   }
   const summary = (
     <div className="kp-stats">
@@ -503,7 +505,8 @@ export default function Detail({ t, cluster, name }: Scope & { name: string }) {
   const nav = useNavigate()
   const location = useLocation()
   const refresh = useCallback(() => bump((n) => n + 1), [])
-  const state = location.state as { uid?: string; deployed?: boolean } | null
+  const state = location.state as { uid?: string; deployed?: boolean; source?: string } | null
+  const backLabel = inventoryLabel(state?.source)
   const clusterId = t.cluster,
     ns = t.ns
   useEffect(() => {
@@ -544,8 +547,8 @@ export default function Detail({ t, cluster, name }: Scope & { name: string }) {
   return (
     <>
       <div className="kp-row" style={{ marginBottom: 14 }}>
-        <Button icon={<ArrowLeftOutlined />} onClick={() => nav('/apps?' + paramsFor(t))}>
-          我的应用
+        <Button icon={<ArrowLeftOutlined />} onClick={() => backLabel ? nav(-1) : nav('/apps?' + paramsFor(t))}>
+          {backLabel || '我的应用'}
         </Button>
         <Space>
           <span className="kp-muted">{last ? '检查于 ' + last.toLocaleTimeString() : ''}</span>

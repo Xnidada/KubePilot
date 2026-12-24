@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import { Modal, Button, Space, message, Spin } from 'antd'
 import { SaveOutlined, CopyOutlined, ReloadOutlined } from '@ant-design/icons'
+import { useAuthStore } from '../stores/auth'
 
 interface YAMLEditorProps {
   visible: boolean
@@ -21,6 +22,7 @@ const YAMLEditor: React.FC<YAMLEditorProps> = ({
   namespace,
   resourceName,
 }) => {
+  const canEdit = useAuthStore(s => s.hasPermission('deployments', 'edit'))
   const [yaml, setYaml] = useState('')
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -54,6 +56,7 @@ const YAMLEditor: React.FC<YAMLEditorProps> = ({
   }
 
   const handleSave = async () => {
+    if (!canEdit) return
     setSaving(true)
     try {
       const token = getAuthToken()
@@ -90,22 +93,22 @@ const YAMLEditor: React.FC<YAMLEditorProps> = ({
 
   return (
     <Modal
-      title={`编辑 YAML - ${resourceType}/${resourceName}`}
+      title={`${canEdit ? '编辑' : '查看'} YAML - ${resourceType}/${resourceName}`}
       open={visible}
       onCancel={onClose}
       width={900}
       footer={
         <Space>
-          <Button onClick={onClose}>取消</Button>
+          <Button onClick={onClose}>{canEdit ? '取消' : '关闭'}</Button>
           <Button icon={<CopyOutlined />} onClick={handleCopy}>
             复制
           </Button>
           <Button icon={<ReloadOutlined />} onClick={fetchYAML}>
             刷新
           </Button>
-          <Button type="primary" icon={<SaveOutlined />} onClick={handleSave} loading={saving}>
+          {canEdit && <Button type="primary" icon={<SaveOutlined />} onClick={handleSave} loading={saving}>
             保存
-          </Button>
+          </Button>}
         </Space>
       }
     >
@@ -116,6 +119,7 @@ const YAMLEditor: React.FC<YAMLEditorProps> = ({
       ) : (
         <textarea
           value={yaml}
+          readOnly={!canEdit}
           onChange={(e) => setYaml(e.target.value)}
           style={{
             width: '100%',

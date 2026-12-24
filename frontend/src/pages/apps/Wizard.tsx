@@ -110,16 +110,30 @@ function InstallForm({
   }
   if (failure) return <Alert type="warning" message={failure} action={<Button onClick={reload}>重试</Button>} />
   if (!data) return <Spin />
+  const back = () => nav('/apps?' + paramsFor(t))
+  const advanced = () => nav('/workloads/deployments/create?' + paramsFor(t))
+  if (data.grants.deployments && !data.grants.services)
+    return (
+      <Result
+        status="info"
+        title="可单独创建 Deployment"
+        subTitle="当前空间允许创建工作负载，暂未授权创建 Service。可通过高级部署运行容器，需要网络入口时请联系管理员。"
+        extra={<Space wrap>
+          <Button type="primary" onClick={advanced}>高级部署</Button>
+          <Button onClick={back}>返回我的应用</Button>
+        </Space>}
+      />
+    )
   if (!data.grants.deployments || !data.grants.services || (template && !data.grants.appstore))
     return (
       <Result
         status="403"
         title="此空间没有所需的发布权限"
         subTitle="请联系管理员开通应用和服务创建权限。使用模板还需要商店安装权限。"
+        extra={<Button onClick={back}>返回我的应用</Button>}
       />
     )
   const selectedClass = data.classes.find((v) => (storageClass ? v.name === storageClass : v.default))
-  const back = () => nav('/apps?' + paramsFor(t))
   const check = async (v: Install) => {
     fail('')
     setBusy('preview')
@@ -225,7 +239,7 @@ function InstallForm({
           <strong>{template ? '从模板安装 · ' + template.name : '使用容器镜像'}</strong>
           <Space wrap>
             {store && <Button onClick={() => nav('/appstore?' + paramsFor(t))}>选择商店模板</Button>}
-            <Button onClick={() => nav('/workloads/deployments/create?' + paramsFor(t))}>高级部署</Button>
+            <Button onClick={advanced}>高级部署</Button>
             {!template && (
               <ComposeDraft
                 apply={(draft) => {

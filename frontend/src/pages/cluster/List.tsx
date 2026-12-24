@@ -27,12 +27,14 @@ import {
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { getClusterList, createCluster, updateCluster, deleteCluster, healthCheckCluster, Cluster } from '../../api/cluster'
+import { useAuthStore } from '../../stores/auth'
 
 const { Title } = Typography
 const { TextArea } = Input
 
 const ClusterList: React.FC = () => {
   const navigate = useNavigate()
+  const can = useAuthStore(s => s.hasPermission)
   const [clusters, setClusters] = useState<Cluster[]>([])
   const [loading, setLoading] = useState(false)
   const [total, setTotal] = useState(0)
@@ -142,11 +144,11 @@ const ClusterList: React.FC = () => {
     {
       title: '集群名称',
       key: 'name',
-      render: (_, record) => (
+      render: (_, record) => record.cluster_wide && can('clusters') ? (
         <a onClick={() => navigate(`/clusters/${record.id}`)}>
           {record.display_name || record.name}
         </a>
-      ),
+      ) : <span>{record.display_name || record.name} <Tag>仅授权空间</Tag></span>,
     },
     {
       title: 'API Server',
@@ -193,7 +195,7 @@ const ClusterList: React.FC = () => {
       title: '操作',
       key: 'action',
       width: 200,
-      render: (_, record) => (
+      render: (_, record) => record.cluster_wide && can('clusters') ? (
         <Space size="small">
           <Tooltip title="查看详情">
             <Button
@@ -202,13 +204,13 @@ const ClusterList: React.FC = () => {
               onClick={() => navigate(`/clusters/${record.id}`)}
             />
           </Tooltip>
-          <Tooltip title="编辑">
+          {can('clusters', 'edit') && <Tooltip title="编辑">
             <Button
               type="link"
               icon={<EditOutlined />}
               onClick={() => handleEdit(record)}
             />
-          </Tooltip>
+          </Tooltip>}
           <Tooltip title="健康检查">
             <Button
               type="link"
@@ -216,7 +218,7 @@ const ClusterList: React.FC = () => {
               onClick={() => handleHealthCheck(record.id)}
             />
           </Tooltip>
-          <Popconfirm
+          {can('clusters', 'delete') && <Popconfirm
             title="确定要删除这个集群吗？"
             onConfirm={() => handleDelete(record.id)}
             okText="确定"
@@ -225,9 +227,11 @@ const ClusterList: React.FC = () => {
             <Tooltip title="删除">
               <Button type="link" danger icon={<DeleteOutlined />} />
             </Tooltip>
-          </Popconfirm>
+          </Popconfirm>}
         </Space>
-      ),
+      ) : can('deployments') ? (
+        <Button type="link" onClick={() => navigate(`/apps?cluster=${record.id}&ns=`)}>查看应用</Button>
+      ) : '—',
     },
   ]
 
@@ -239,9 +243,9 @@ const ClusterList: React.FC = () => {
           <Button icon={<SyncOutlined />} onClick={fetchClusters}>
             刷新
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>
+          {can('clusters', 'create') && <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>
             添加集群
-          </Button>
+          </Button>}
         </Space>
       </div>
 

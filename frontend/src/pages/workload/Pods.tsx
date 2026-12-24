@@ -21,6 +21,7 @@ import LogViewer from '../../components/LogViewer'
 import PodFileManager from '../../components/PodFileManager'
 import Terminal from '../../components/Terminal'
 import { usePolling, hasTerminatingResource } from '../../hooks/usePolling'
+import { useBatchSelection, workloadRowKey } from './useBatchSelection'
 
 const { Title, Text } = Typography
 
@@ -28,24 +29,30 @@ const { Title, Text } = Typography
 const WorkloadPods: React.FC = () => {
   const nav=useNavigate()
   const canAI=useAuthStore(s=>s.hasPermission('aiops','execute'))
+  const canView = useAuthStore(s => s.hasPermission('pods', 'view'))
+  const canCreate = useAuthStore(s => s.hasPermission('pods', 'create'))
+  const canExec = useAuthStore(s => s.hasPermission('pods', 'exec'))
+  const canDelete = useAuthStore(s => s.hasPermission('pods', 'delete'))
+  const canBatch = useAuthStore(s => s.hasPermission('operations', 'execute'))
   const [pods, setPods] = useState<Pod[]>([])
   const [loading, setLoading] = useState(false)
   const { clusters, selectedCluster, selectedNamespace, namespaces, setSelectedCluster, setSelectedNamespace, label } = useWorkloadScope()
   const sequence = useRef(0)
 
-  const [searchText, setSearchText] = useState('')
+  const {
+    searchText, setSearchText, dataSource, pagination,
+    selectedRows, selectedRowKeys, setSelectedRowKeys, isSelectionCurrent,
+  } = useBatchSelection(pods, selectedCluster, selectedNamespace, loading || !canBatch)
   const [createModalVisible, setCreateModalVisible] = useState(false)
   const [logVisible, setLogVisible] = useState(false)
   const [fileManagerVisible, setFileManagerVisible] = useState(false)
   const [terminalVisible, setTerminalVisible] = useState(false)
   const [selectedPod, setSelectedPod] = useState<Pod | null>(null)
-  const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([])
   const [createForm] = Form.useForm()
 
   useEffect(() => {
     sequence.current++
     setPods([])
-    setSelectedRowKeys([])
     if (selectedCluster) void fetchPods()
   }, [selectedCluster, selectedNamespace])
 
@@ -56,7 +63,10 @@ const WorkloadPods: React.FC = () => {
     try {
       const res = await getPods(selectedCluster, selectedNamespace || undefined)
       if (sequence.current === request) setPods(res.data || [])
-    } catch (e) { console.error(e) }
+    } catch (e) {
+      if (sequence.current === request) setSelectedRowKeys([])
+      console.error(e)
+    }
     finally { if (sequence.current === request) setLoading(false) }
   }, [selectedCluster, selectedNamespace])
 
@@ -103,16 +113,19 @@ const WorkloadPods: React.FC = () => {
       okText: '删除',
       okType: 'danger',
       onOk: async () => {
-        const resources = selectedRowKeys.map(key => {
-          const [namespace, name] = key.split('/')
-          return { kind: 'Pod', name, namespace }
-        })
+        if (!isSelectionCurrent()) {
+          message.warning('列表或选择已变化，请重新确认批量操作')
+          return
+        }
+        const resources = selectedRows.map(({ namespace, name, uid }) => ({ kind: 'Pod', name, namespace, uid }))
         try {
           const {data} = await batchOperation({ cluster_id: selectedCluster, resources, action: 'delete' })
           if(data.failed) Modal.warning({title:'部分操作失败',content:data.results.filter(v=>v.status==='failed').map(v=><p key={v.ns+'/'+v.name}>{v.ns}/{v.name}</p>)})
           else message.info(`已提交删除 ${data.success} 个 Pod`)
-          setSelectedRowKeys([])
-          fetchPods()
+          if (isSelectionCurrent()) {
+            setSelectedRowKeys([])
+            fetchPods()
+          }
         } catch (e) {
           message.error('批量删除失败')
         }
@@ -123,8 +136,6 @@ const WorkloadPods: React.FC = () => {
   const columns: ColumnsType<Pod> = [
     {
       title: '名称', dataIndex: 'name', key: 'name', ellipsis: true,
-      filteredValue: searchText ? [searchText] : null,
-      onFilter: (v, r) => r.name.includes(v as string),
     },
     { title: '命名空间', dataIndex: 'namespace', key: 'namespace' },
     {
@@ -143,26 +154,26 @@ const WorkloadPods: React.FC = () => {
       title: '操作', key: 'action', width: 200,
       render: (_, record) => (
         <Space size="small">
-          <Button size="small" onClick={()=>{
+          {canView && <Button size="small" onClick={()=>{
             const item=podIssue({...record,reason:''})
             Modal.info({title:item?.title||'实例诊断', content:<>
               <p>{label} / {record.namespace} / {record.name}</p><p>{record.status} · 就绪 {record.ready} · 重启 {record.restarts}</p>
               <p>{item?.next||'未发现常见启动异常，请结合应用访问入口和日志判断。'}</p>
               {canAI&&<Button onClick={()=>{Modal.destroyAll();nav('/aiops/diagnosis?cluster='+selectedCluster+'&ns='+record.namespace,{state:{type:'pod',name:record.name}})}}>AI 深入分析</Button>}
             </>})
-          }}>诊断</Button>
-          <Tooltip title="日志">
+          }}>诊断</Button>}
+          {canView && <Tooltip title="日志">
             <Button type="link" icon={<FileTextOutlined />} onClick={() => { setSelectedPod(record); setLogVisible(true) }} />
-          </Tooltip>
-          <Tooltip title="文件管理">
+          </Tooltip>}
+          {canView && <Tooltip title="文件管理">
             <Button type="link" icon={<FolderOutlined />} onClick={() => { setSelectedPod(record); setFileManagerVisible(true) }} />
-          </Tooltip>
-          <Tooltip title="终端">
+          </Tooltip>}
+          {canExec && <Tooltip title="终端">
             <Button type="link" icon={<CodeOutlined />} onClick={() => { setSelectedPod(record); setTerminalVisible(true) }} />
-          </Tooltip>
-          <Tooltip title="删除">
+          </Tooltip>}
+          {canDelete && <Tooltip title="删除">
             <Button type="link" danger icon={<DeleteOutlined />} onClick={() => handleDelete(record)} />
-          </Tooltip>
+          </Tooltip>}
         </Space>
       ),
     },
@@ -177,16 +188,16 @@ const WorkloadPods: React.FC = () => {
           <Select value={selectedNamespace || undefined} onChange={setSelectedNamespace} style={{ width: 150 }} placeholder="所有命名空间" allowClear options={namespaces.map(ns => ({ label: ns, value: ns }))} />
           <Input placeholder="搜索..." prefix={<SearchOutlined />} value={searchText} onChange={(e) => setSearchText(e.target.value)} style={{ width: 200 }} />
           <Button icon={<SyncOutlined />} onClick={fetchPods}>刷新</Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalVisible(true)}>创建</Button>
+          {canCreate && <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalVisible(true)}>创建</Button>}
         </Space>
       </div>
 
       {/* 批量操作栏 */}
-      {selectedRowKeys.length > 0 && (
+      {canBatch && selectedRowKeys.length > 0 && (
         <Card style={{ marginBottom: 16 }}>
           <Space>
             <Text strong>已选择 {selectedRowKeys.length} 项</Text>
-            <Button danger icon={<DeleteOutlined />} onClick={handleBatchDelete}>批量删除</Button>
+            <Button disabled={loading} danger icon={<DeleteOutlined />} onClick={handleBatchDelete}>批量删除</Button>
             <Button type="link" onClick={() => setSelectedRowKeys([])}>取消选择</Button>
           </Space>
         </Card>
@@ -195,18 +206,19 @@ const WorkloadPods: React.FC = () => {
       <Card>
         <Table
           columns={columns}
-          dataSource={pods}
-          rowKey={(r) => `${r.namespace}/${r.name}`}
+          dataSource={dataSource}
+          pagination={pagination}
+          rowKey={workloadRowKey}
           loading={loading}
-          rowSelection={{
+          rowSelection={canBatch ? {
             selectedRowKeys,
-            onChange: (keys: any[]) => setSelectedRowKeys(keys),
-          }}
+            onChange: setSelectedRowKeys,
+          } : undefined}
         />
       </Card>
 
       {/* Create Pod Modal */}
-      <Modal title="创建 Pod" open={createModalVisible} onCancel={() => { setCreateModalVisible(false); createForm.resetFields() }} onOk={() => createForm.submit()} width={500}>
+      <Modal title="创建 Pod" open={canCreate && createModalVisible} onCancel={() => { setCreateModalVisible(false); createForm.resetFields() }} onOk={() => createForm.submit()} width={500}>
         <Form form={createForm} layout="vertical" onFinish={handleCreate}>
           <Form.Item name="namespace" label="命名空间" rules={[{ required: true }]}>
             <Select options={namespaces.map(ns => ({ label: ns, value: ns }))} />
@@ -221,7 +233,7 @@ const WorkloadPods: React.FC = () => {
       </Modal>
 
       {/* Log Viewer */}
-      {selectedPod && (
+      {canView && selectedPod && (
         <LogViewer
           visible={logVisible}
           onClose={() => { setLogVisible(false); setSelectedPod(null) }}
@@ -232,7 +244,7 @@ const WorkloadPods: React.FC = () => {
       )}
 
       {/* File Manager */}
-      {selectedPod && (
+      {canView && selectedPod && (
         <PodFileManager
           visible={fileManagerVisible}
           onClose={() => { setFileManagerVisible(false); setSelectedPod(null) }}
@@ -243,7 +255,7 @@ const WorkloadPods: React.FC = () => {
       )}
 
       {/* Terminal */}
-      {selectedPod && (
+      {canExec && selectedPod && (
         <Terminal
           visible={terminalVisible}
           onClose={() => { setTerminalVisible(false); setSelectedPod(null) }}

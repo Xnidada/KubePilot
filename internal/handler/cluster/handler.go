@@ -88,6 +88,25 @@ func (h *Handler) Delete(c *gin.Context) {
 }
 
 func (h *Handler) List(c *gin.Context) {
+	h.list(c, false)
+}
+
+// WorkloadTargets supplies the environment picker without granting access to
+// cluster management, API server addresses, capacity or other inventory data.
+func (h *Handler) WorkloadTargets(c *gin.Context) {
+	h.list(c, true)
+}
+
+type workloadTarget struct {
+	ID          uint   `json:"id"`
+	Name        string `json:"name"`
+	DisplayName string `json:"display_name"`
+	Environment string `json:"environment"`
+	Status      string `json:"status"`
+	ClusterWide bool   `json:"cluster_wide"`
+}
+
+func (h *Handler) list(c *gin.Context, targetsOnly bool) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	size, _ := strconv.Atoi(c.DefaultQuery("size", "10"))
 
@@ -107,20 +126,45 @@ func (h *Handler) List(c *gin.Context) {
 		return
 	}
 	var ids []uint
+	var grants *access.EffectiveAccess
 	if !role.IsSystem && role.Name != "admin" {
-		allowed, err := access.NewService(model.DB).ClusterIDs(c.Request.Context(), id, access.PermissionRead)
+		effective, err := access.NewService(model.DB).Effective(c.Request.Context(), id)
 		if err != nil {
 			response.InternalError(c, "无法获取已授权的集群")
 			return
 		}
-		ids = append([]uint{}, allowed...)
+		grants = effective
+		ids = grants.ClusterIDs(access.PermissionRead)
 	}
 	result, total, err := h.service.ListAllowed(page, size, ids)
 	if err != nil {
 		response.InternalError(c, "读取集群失败")
 		return
 	}
-	response.PageSuccess(c, result, total, page, size)
+	if targetsOnly {
+		targets := make([]workloadTarget, 0, len(result))
+		for _, item := range result {
+			targets = append(targets, workloadTarget{
+				ID: item.ID, Name: item.Name, DisplayName: item.DisplayName,
+				Environment: item.Environment, Status: item.Status,
+				ClusterWide: grants == nil || grants.CanCluster(item.ID, access.PermissionRead),
+			})
+		}
+		response.PageSuccess(c, targets, total, page, size)
+		return
+	}
+	type listedCluster struct {
+		cluster.ClusterResponse
+		ClusterWide bool `json:"cluster_wide"`
+	}
+	list := make([]listedCluster, 0, len(result))
+	for _, item := range result {
+		list = append(list, listedCluster{
+			ClusterResponse: item,
+			ClusterWide:     grants == nil || grants.CanCluster(item.ID, access.PermissionRead),
+		})
+	}
+	response.PageSuccess(c, list, total, page, size)
 }
 
 func (h *Handler) HealthCheck(c *gin.Context) {

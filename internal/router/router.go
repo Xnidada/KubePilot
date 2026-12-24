@@ -123,6 +123,7 @@ func Setup(cfg *config.Config, cacheInstance cache.Cache, modReg *module.Registr
 		{
 			// User profile
 			protected.GET("/profile", authHandler.GetProfile)
+			protected.GET("/profile/workload-targets", clusterHandler.WorkloadTargets)
 			protected.PUT("/profile/password", authHandler.ChangePassword)
 
 			if modReg != nil {

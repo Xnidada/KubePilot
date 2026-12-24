@@ -1,0 +1,251 @@
+package router
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/kubepilot/kubepilot/internal/authz"
+	authhandler "github.com/kubepilot/kubepilot/internal/handler/auth"
+	clusterhandler "github.com/kubepilot/kubepilot/internal/handler/cluster"
+	"github.com/kubepilot/kubepilot/internal/handler/workload"
+	"github.com/kubepilot/kubepilot/internal/k8s"
+	"github.com/kubepilot/kubepilot/internal/middleware"
+	"github.com/kubepilot/kubepilot/internal/model"
+	"github.com/kubepilot/kubepilot/internal/pkg/logger"
+	"github.com/kubepilot/kubepilot/internal/pkg/utils"
+	"github.com/kubepilot/kubepilot/internal/service/auth"
+	"github.com/kubepilot/kubepilot/internal/service/cluster"
+	"github.com/kubepilot/kubepilot/internal/testutil"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+)
+
+func TestPostgresWorkloadTargetsForSeededRoles(t *testing.T) {
+	db := testutil.Postgres(t, &model.Role{}, &model.User{}, &model.LoginLog{}, &model.UserTwoFactor{}, &model.AgentApprovalSetting{},
+		&model.Cluster{}, &model.UserCluster{}, &model.UserGroup{}, &model.UserGroupMember{}, &model.GroupCluster{})
+	previousDB, previousManager := model.DB, k8s.Manager
+	t.Cleanup(func() { model.DB, k8s.Manager = previousDB, previousManager })
+	model.DB = db
+	_ = logger.GetLogger()
+	password := uuid.NewString()
+	t.Setenv("KUBEPILOT_BOOTSTRAP_ADMIN_PASSWORD", uuid.NewString())
+	t.Setenv("KUBEPILOT_SEED_DEMO_USERS", "true")
+	t.Setenv("KUBEPILOT_DEMO_PASSWORD", password)
+	if err := model.SeedData(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&[]model.Cluster{
+		{ID: 1, Name: "shared", DisplayName: "Team", Environment: "staging", Status: "connected"},
+		{ID: 2, Name: "lab", DisplayName: "Lab", Environment: "development", Status: "connected"},
+		{ID: 3, Name: "unassigned"},
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	k8s.InitClientManager(1, 1, nil)
+	cfg := []byte(`apiVersion: v1
+kind: Config
+clusters: [{name: test, cluster: {server: "http://127.0.0.1:1"}}]
+contexts: [{name: test, context: {cluster: test, user: test}}]
+current-context: test
+users: [{name: test, user: {}}]
+`)
+	if err := k8s.Manager.RegisterClient(1, cfg, "default"); err != nil {
+		t.Fatal(err)
+	}
+	client, err := k8s.Manager.GetClient(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := []runtime.Object{&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "release"}}}
+	for _, ns := range []string{"dev", "ops", "qa"} {
+		objects = append(objects,
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "api"}},
+			&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "api-0", UID: "pod-id"}},
+		)
+	}
+	client.Clientset, client.MetricsClient, client.Discovery = fake.NewSimpleClientset(objects...), nil, nil
+
+	// Mount the normal handlers and policies without starting any background workers.
+	jwt := utils.NewJWTManager(uuid.NewString(), time.Minute, "targets-test")
+	login := authhandler.NewHandler(auth.NewService(db, jwt), db)
+	clusters := clusterhandler.NewHandler(cluster.NewService(db, ""))
+	workloads := workload.NewHandler()
+	_, authorizer := SetupAuthorizer(db)
+	r := gin.New()
+	r.POST("/api/v1/auth/login", login.Login)
+	api := r.Group("/api/v1", middleware.AuthMiddleware(jwt), func(c *gin.Context) {
+		c.Set(authz.ContextAuthorizerKey, authorizer)
+		c.Next()
+	}, middleware.PolicyAuthzMiddleware(authorizer), middleware.ProductionWriteGate(db))
+	api.GET("/profile/workload-targets", clusters.WorkloadTargets)
+	api.GET("/clusters", clusters.List)
+	api.GET("/clusters/:id/namespaces", clusters.GetNamespaces)
+	api.GET("/clusters/:id/workloads/deployments", workloads.ListDeployments)
+	api.GET("/clusters/:id/workloads/pods", workloads.ListPods)
+	api.POST("/clusters/:id/workloads/deployments/enterprise", workloads.CreateEnterpriseDeployment)
+	api.PUT("/clusters/:id/workloads/deployments/:ns/:name", workloads.UpdateDeployment)
+	api.GET("/clusters/:id/workloads/deployments/:ns/:name", workloads.GetDeployment)
+
+	loginAs := func(t *testing.T, username, role string) auth.LoginResponse {
+		t.Helper()
+		body, err := json.Marshal(auth.LoginRequest{Username: username, Password: password})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(body)))
+		var session struct{ Data auth.LoginResponse }
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &session) != nil ||
+			session.Data.Token == "" || session.Data.User.RoleName != role || session.Data.User.IsSystem {
+			t.Fatalf("unexpected login result for role %s (HTTP %d)", role, rec.Code)
+		}
+		return session.Data
+	}
+	request := func(t *testing.T, session auth.LoginResponse, method, path, body string, status int) []byte {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/v1"+path, bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+session.Token)
+		out := httptest.NewRecorder()
+		r.ServeHTTP(out, req)
+		if out.Code != status {
+			t.Fatalf("%s %s returned HTTP %d for role %s", method, path, out.Code, session.User.RoleName)
+		}
+		return out.Body.Bytes()
+	}
+
+	for _, tc := range []struct{ username, role, ns string }{
+		{"developer", "user", "dev"}, {"operator", "operator", "ops"}, {"viewer", "viewer", "qa"},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			session := loginAs(t, tc.username, tc.role)
+			get := func(path string, result any) {
+				t.Helper()
+				raw := request(t, session, http.MethodGet, path, "", http.StatusOK)
+				if err := json.Unmarshal(raw, result); err != nil {
+					t.Fatal(err)
+				}
+			}
+			type clusterPage struct {
+				Total, Page, Size int
+				Data              []map[string]any
+			}
+			getPage := func(path string) clusterPage {
+				t.Helper()
+				var page clusterPage
+				get(path, &page)
+				return page
+			}
+			page := getPage("/profile/workload-targets")
+			if page.Total != 0 || len(page.Data) != 0 {
+				t.Fatal("fresh account should start with an empty environment picker")
+			}
+			uid := session.User.ID
+			var grants []any
+			if tc.role == "operator" {
+				grants = []any{
+					&model.UserGroup{ID: 1, Name: "oncall", Status: 1},
+					&model.UserGroupMember{GroupID: 1, UserID: uid, Status: 1},
+					&model.GroupCluster{GroupID: 1, ClusterID: 1, Namespace: tc.ns, PermissionLevel: "write", Status: 1},
+				}
+			} else {
+				grants = []any{&model.UserCluster{UserID: uid, ClusterID: 1, Namespace: tc.ns, PermissionLevel: "read"}}
+			}
+			if tc.role == "viewer" {
+				grants = append(grants, &model.UserCluster{UserID: uid, ClusterID: 2, Namespace: "*", PermissionLevel: "read"})
+			}
+			for _, grant := range grants {
+				if err := db.Create(grant).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantPage := 1
+			if tc.role == "viewer" {
+				page = getPage("/clusters")
+				if page.Total != 2 || len(page.Data) != 2 || page.Data[0]["cluster_wide"] != true || page.Data[1]["cluster_wide"] != false {
+					t.Fatal("cluster list did not distinguish full and namespace-only access")
+				}
+				page = getPage("/profile/workload-targets?page=1&size=1")
+				if len(page.Data) != 1 || page.Data[0]["name"] != "lab" || page.Data[0]["cluster_wide"] != true {
+					t.Fatal("missing whole-cluster target on page one")
+				}
+				wantPage = 2
+			}
+			page = getPage("/profile/workload-targets?page=" + strconv.Itoa(wantPage) + "&size=1")
+			target := map[string]any{
+				"id": float64(1), "name": "shared", "display_name": "Team",
+				"environment": "staging", "status": "connected", "cluster_wide": false,
+			}
+			if page.Total != wantPage || page.Page != wantPage || page.Size != 1 ||
+				len(page.Data) != 1 || !reflect.DeepEqual(page.Data[0], target) {
+				t.Fatal("namespace target, visible fields or pagination mismatch")
+			}
+			var spaces struct{ Data []string }
+			get("/clusters/1/namespaces", &spaces)
+			if !reflect.DeepEqual(spaces.Data, []string{tc.ns}) {
+				t.Fatalf("unexpected namespaces: %v", spaces.Data)
+			}
+			for resource, name := range map[string]string{"deployments": "api", "pods": "api-0"} {
+				for _, query := range []string{"", "?ns=" + tc.ns} {
+					var rows struct {
+						Data []struct{ Namespace, Name string }
+					}
+					get("/clusters/1/workloads/"+resource+query, &rows)
+					if len(rows.Data) != 1 || rows.Data[0].Name != name || rows.Data[0].Namespace != tc.ns {
+						t.Fatalf("unexpected %s list for %s: %v", resource, tc.role, rows.Data)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("create-update-view", func(t *testing.T) {
+		developer := loginAs(t, "developer", "user")
+		operator := loginAs(t, "operator", "operator")
+		viewer := loginAs(t, "viewer", "viewer")
+		if err := db.Create(&[]model.UserCluster{
+			{UserID: developer.User.ID, ClusterID: 1, Namespace: "release", PermissionLevel: "write"},
+			{UserID: operator.User.ID, ClusterID: 1, Namespace: "release", PermissionLevel: "write"},
+			{UserID: viewer.User.ID, ClusterID: 1, Namespace: "release", PermissionLevel: "read"},
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		const base = "/clusters/1/workloads/deployments"
+		const detail = base + "/release/web"
+		request(t, developer, http.MethodPost, base+"/enterprise?ns=release",
+			`{"namespace":"release","name":"web","replicas":1,"containers":[{"name":"web","image":"web:v1"}]}`, http.StatusCreated)
+		checkImage := func(want string) {
+			t.Helper()
+			var result struct {
+				Data struct {
+					Containers []struct{ Name, Image string }
+				}
+			}
+			raw := request(t, viewer, http.MethodGet, detail, "", http.StatusOK)
+			if err := json.Unmarshal(raw, &result); err != nil {
+				t.Fatal(err)
+			}
+			containers := result.Data.Containers
+			if len(containers) != 1 || containers[0].Name != "web" || containers[0].Image != want {
+				t.Fatalf("expected image %s, got %v", want, containers)
+			}
+		}
+		checkImage("web:v1")
+		request(t, operator, http.MethodPut, detail,
+			`{"containers":[{"name":"web","image":"web:v2"}]}`, http.StatusOK)
+		checkImage("web:v2")
+	})
+}

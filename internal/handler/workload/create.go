@@ -3,6 +3,7 @@ package workload
 import (
 	"context"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/kubepilot/kubepilot/internal/authz"
@@ -817,7 +818,7 @@ func buildProbe(cfg *ProbeConfig) *corev1.Probe {
 	case "http":
 		if cfg.HTTPGet != nil {
 			scheme := corev1.URISchemeHTTP
-			if cfg.HTTPGet.Scheme == "https" {
+			if strings.EqualFold(cfg.HTTPGet.Scheme, "https") {
 				scheme = corev1.URISchemeHTTPS
 			}
 			headers := make([]corev1.HTTPHeader, 0)

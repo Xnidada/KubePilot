@@ -13,6 +13,7 @@ import { getDeployments, type Deployment } from '../../api/workload'
 import { getIngresses, type Ingress } from '../../api/resources'
 import { TargetPicker, appPath, errorText, paramsFor, type Scope } from './scope'
 import { Credential, State, useFeature, useOptions } from './Shared'
+import { inventoryState, type InventoryMode } from './inventory'
 import Wizard from './Wizard'
 import Detail from './Detail'
 
@@ -38,6 +39,7 @@ function Registry({ t }: Scope) {
           { title: '仓库凭据', dataIndex: 'name' },
           {
             title: '操作',
+            hidden: !data.grants.deployments || !data.grants.services,
             render: (_, row) => (
               <Button
                 type="link"
@@ -53,15 +55,27 @@ function Registry({ t }: Scope) {
   )
 }
 
-function Inventory({ t, mode }: Scope & { mode: 'apps' | 'domains' | 'releases' }) {
+function Inventory({ t, mode }: Scope & { mode: InventoryMode }) {
   const nav = useNavigate()
+  const location = useLocation()
   const [items, setItems] = useState<Deployment[]>()
   const [domains, setDomains] = useState<Ingress[]>([])
   const [revision, bump] = useState(0)
   const [failure, fail] = useState('')
-  const [search, setSearch] = useState('')
-  const [status, setStatus] = useState('all')
+  const saved = location.state?.inventory
+  const { search, status } = inventoryState(saved, items?.length || 0, mode)
+  const scope = paramsFor(t)
+  // Freeze the original scope before a detail view remembers its own namespace.
+  useEffect(() => {
+    const params = new URLSearchParams(location.search)
+    if (!params.has('cluster') || !params.has('ns')) {
+      nav({ search: '?' + scope }, { replace: true, state: location.state })
+    }
+  }, [location.search, location.state, nav, scope])
   const canCreate = useAuthStore((s) => s.hasPermission('deployments', 'create'))
+  const canRollback = useAuthStore((s) => s.hasPermission('deployments', 'execute'))
+  const canManageAccess = useAuthStore((s) => ['create', 'edit'].some(action =>
+    s.hasPermission('services', action) || s.hasPermission('ingresses', action)))
   const store = useFeature('appstore')
   useEffect(() => {
     let alive = true
@@ -97,8 +111,12 @@ function Inventory({ t, mode }: Scope & { mode: 'apps' | 'domains' | 'releases' 
       ),
     [items, search, status],
   )
-  const [page, goPage] = useState(1)
-  const open = (v: Deployment, tab?: string) => nav(appPath({ ...t, ns: v.namespace }, v.name, tab))
+  const current = inventoryState(saved, list.length, mode)
+  const { page, pageSize } = current
+  const change = (patch: Partial<typeof current>) =>
+    nav({ search: '?' + scope }, { replace: true, state: { inventory: { ...current, ...patch } } })
+  const open = (v: Deployment, tab?: string) =>
+    nav(appPath({ ...t, ns: v.namespace }, v.name, tab), { state: { source: mode, uid: v.uid } })
   const actions = (
     <Space wrap>
       {store && <Button onClick={() => nav('/appstore?' + paramsFor(t))}>应用商店</Button>}
@@ -149,7 +167,7 @@ function Inventory({ t, mode }: Scope & { mode: 'apps' | 'domains' | 'releases' 
             size="small"
             dataSource={domains}
             rowKey={(v) => v.namespace + '/' + v.name}
-            locale={{ emptyText: '没有已绑定的域名。请在下方选择应用并添加域名。' }}
+            locale={{ emptyText: canManageAccess ? '没有已绑定的域名。请在下方选择应用并添加域名。' : '没有已绑定的域名。' }}
             columns={[
               { title: '域名', render: (_, v) => v.hosts?.join(', ') || '未指定' },
               { title: '空间', dataIndex: 'namespace' },
@@ -157,7 +175,7 @@ function Inventory({ t, mode }: Scope & { mode: 'apps' | 'domains' | 'releases' 
               { title: '协议', render: (_, v) => (v.tls ? 'HTTPS' : 'HTTP') },
             ]}
           />
-          <h3>选择应用管理入口、域名和证书</h3>
+          <h3>{canManageAccess ? '选择应用管理入口、域名和证书' : '选择应用查看入口和域名'}</h3>
         </>
       )}
       <div className="kp-row">
@@ -168,19 +186,13 @@ function Inventory({ t, mode }: Scope & { mode: 'apps' | 'domains' | 'releases' 
             allowClear
             style={{ width: 240 }}
             value={search}
-            onChange={(e) => {
-              setSearch(e.target.value)
-              goPage(1)
-            }}
+            onChange={(e) => change({ search: e.target.value, page: 1 })}
           />
           <Select
             aria-label="应用状态"
             style={{ width: 148 }}
             value={status}
-            onChange={(v) => {
-              setStatus(v)
-              goPage(1)
-            }}
+            onChange={(v) => change({ status: v, page: 1 })}
             options={[
               { label: '全部应用', value: 'all' },
               { label: '应用中心发布', value: 'managed' },
@@ -194,19 +206,19 @@ function Inventory({ t, mode }: Scope & { mode: 'apps' | 'domains' | 'releases' 
             icon={<ReloadOutlined />}
             onClick={() => {
               bump((v) => v + 1)
-              goPage(1)
+              change({ page: 1 })
             }}
           >
             刷新
           </Button>
         </div>
-        {mode === 'apps' && actions}
+        {mode === 'apps' && items.length > 0 && actions}
       </div>
       {!items.length ? (
         <Empty
           description={
             canCreate
-              ? '这个空间还没有应用，选择模板或填写镜像开始部署。'
+              ? store ? '这个空间还没有应用，选择模板或填写镜像开始部署。' : '这个空间还没有应用，点击部署应用开始创建。'
               : '这个范围内没有可见的应用。如需发布，请联系管理员申请权限。'
           }
         >
@@ -217,6 +229,7 @@ function Inventory({ t, mode }: Scope & { mode: 'apps' | 'domains' | 'releases' 
       ) : mode !== 'apps' ? (
         <Table
           dataSource={list}
+          pagination={{ current: page, pageSize, onChange: (page, pageSize) => change({ page, pageSize }) }}
           rowKey={(v) => v.namespace + '/' + v.name}
           columns={[
             { title: '应用', dataIndex: 'name' },
@@ -228,7 +241,9 @@ function Inventory({ t, mode }: Scope & { mode: 'apps' | 'domains' | 'releases' 
               title: '操作',
               render: (_, v) => (
                 <Button type="link" onClick={() => open(v, mode === 'domains' ? 'network' : 'history')}>
-                  {mode === 'domains' ? '管理访问' : '发布历史与回退'}
+                  {mode === 'domains'
+                    ? canManageAccess ? '管理访问' : '查看访问'
+                    : canRollback ? '发布历史与回退' : '查看发布历史'}
                 </Button>
               ),
             },
@@ -237,7 +252,7 @@ function Inventory({ t, mode }: Scope & { mode: 'apps' | 'domains' | 'releases' 
       ) : (
         <>
           <div className="kp-grid">
-            {list.slice((page - 1) * 12, page * 12).map((v) => (
+            {list.slice((page - 1) * pageSize, page * pageSize).map((v) => (
               <Card key={v.namespace + '/' + v.name}>
                 <div className="kp-row">
                   <span className="kp-symbol">
@@ -274,13 +289,13 @@ function Inventory({ t, mode }: Scope & { mode: 'apps' | 'domains' | 'releases' 
               </Card>
             ))}
           </div>
-          {list.length > 12 && (
+          {list.length > pageSize && (
             <div className="kp-toolbar">
-              <Button disabled={page <= 1} onClick={() => goPage(page - 1)}>
+              <Button disabled={page <= 1} onClick={() => change({ page: page - 1 })}>
                 上一页
               </Button>
-              第 {page} / {Math.ceil(list.length / 12)} 页
-              <Button disabled={page * 12 >= list.length} onClick={() => goPage(page + 1)}>
+              第 {page} / {Math.ceil(list.length / pageSize)} 页
+              <Button disabled={page * pageSize >= list.length} onClick={() => change({ page: page + 1 })}>
                 下一页
               </Button>
             </div>

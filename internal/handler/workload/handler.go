@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"reflect"
 	"sort"
@@ -232,22 +233,22 @@ func (h *Handler) GetDeployment(c *gin.Context) {
 	}
 
 	type DeploymentDetail struct {
-		Name                   string            `json:"name"`
-		Namespace              string            `json:"namespace"`
-		Labels                 map[string]string `json:"labels"`
-		Annotations            map[string]string `json:"annotations"`
-		Replicas               int32             `json:"replicas"`
-		MaxSurge               *int              `json:"max_surge,omitempty"`
-		MaxUnavail             *int              `json:"max_unavailable,omitempty"`
-		Containers             []ContainerDetail `json:"containers"`
-		Volumes                []VolumeConfig    `json:"volumes,omitempty"`
-		NodeSelector           map[string]string `json:"node_selector,omitempty"`
-		Tolerations            []Toleration      `json:"tolerations,omitempty"`
-		ServiceAccountName     string            `json:"service_account_name,omitempty"`
-		DNSPolicy              string            `json:"dns_policy,omitempty"`
-		HostNetwork            bool              `json:"host_network,omitempty"`
-		RestartPolicy          string            `json:"restart_policy,omitempty"`
-		TerminationGracePeriod *int64            `json:"termination_grace_period,omitempty"`
+		Name                   string              `json:"name"`
+		Namespace              string              `json:"namespace"`
+		Labels                 map[string]string   `json:"labels"`
+		Annotations            map[string]string   `json:"annotations"`
+		Replicas               int32               `json:"replicas"`
+		MaxSurge               *intstr.IntOrString `json:"max_surge,omitempty"`
+		MaxUnavail             *intstr.IntOrString `json:"max_unavailable,omitempty"`
+		Containers             []ContainerDetail   `json:"containers"`
+		Volumes                []VolumeConfig      `json:"volumes,omitempty"`
+		NodeSelector           map[string]string   `json:"node_selector,omitempty"`
+		Tolerations            []Toleration        `json:"tolerations,omitempty"`
+		ServiceAccountName     string              `json:"service_account_name,omitempty"`
+		DNSPolicy              string              `json:"dns_policy,omitempty"`
+		HostNetwork            bool                `json:"host_network,omitempty"`
+		RestartPolicy          string              `json:"restart_policy,omitempty"`
+		TerminationGracePeriod *int64              `json:"termination_grace_period,omitempty"`
 	}
 
 	detail := DeploymentDetail{
@@ -268,15 +269,9 @@ func (h *Handler) GetDeployment(c *gin.Context) {
 	}
 
 	// 解析滚动更新策略
-	if deployment.Spec.Strategy.RollingUpdate != nil {
-		if deployment.Spec.Strategy.RollingUpdate.MaxSurge != nil {
-			val, _ := intstr.GetScaledValueFromIntOrPercent(deployment.Spec.Strategy.RollingUpdate.MaxSurge, 100, true)
-			detail.MaxSurge = &val
-		}
-		if deployment.Spec.Strategy.RollingUpdate.MaxUnavailable != nil {
-			val, _ := intstr.GetScaledValueFromIntOrPercent(deployment.Spec.Strategy.RollingUpdate.MaxUnavailable, 100, true)
-			detail.MaxUnavail = &val
-		}
+	if rolling := deployment.Spec.Strategy.RollingUpdate; rolling != nil {
+		detail.MaxSurge = rolling.MaxSurge
+		detail.MaxUnavail = rolling.MaxUnavailable
 	}
 
 	// 解析容器配置
@@ -431,9 +426,62 @@ func parseProbe(probe *corev1.Probe) *ProbeConfig {
 		config.Exec = &ExecProbe{
 			Command: probe.Exec.Command,
 		}
+	} else if probe.GRPC != nil {
+		config.ProbeType = "grpc"
 	}
 
 	return config
+}
+
+// Preserve fields outside the graphical editor, such as gRPC handlers,
+// named ports, HTTP headers and probe-level termination grace periods.
+func mergeEditedProbe(old *corev1.Probe, cfg *ProbeConfig) *corev1.Probe {
+	if cfg == nil {
+		return nil
+	}
+	if old == nil {
+		return buildProbe(cfg)
+	}
+	if reflect.DeepEqual(parseProbe(old), cfg) {
+		return old.DeepCopy()
+	}
+	next := buildProbe(cfg)
+	next.TerminationGracePeriodSeconds = old.TerminationGracePeriodSeconds
+	if old.HTTPGet != nil && next.HTTPGet != nil {
+		next.HTTPGet.Host = old.HTTPGet.Host
+		if cfg.HTTPGet.Headers == nil {
+			next.HTTPGet.HTTPHeaders = old.HTTPGet.HTTPHeaders
+		}
+		if cfg.HTTPGet.Port == 0 && old.HTTPGet.Port.Type == intstr.String {
+			next.HTTPGet.Port = old.HTTPGet.Port
+		}
+	}
+	if old.TCPSocket != nil && next.TCPSocket != nil {
+		next.TCPSocket.Host = old.TCPSocket.Host
+		if cfg.TCPSocket.Port == 0 && old.TCPSocket.Port.Type == intstr.String {
+			next.TCPSocket.Port = old.TCPSocket.Port
+		}
+	}
+	return next
+}
+
+func applyRollingUpdate(strategy *appsv1.DeploymentStrategy, surge, unavailable *intstr.IntOrString) {
+	if surge == nil && unavailable == nil {
+		return
+	}
+	if strategy.RollingUpdate == nil {
+		defaultSurge, defaultUnavailable := intstr.FromInt(1), intstr.FromInt(0)
+		strategy.RollingUpdate = &appsv1.RollingUpdateDeployment{
+			MaxSurge: &defaultSurge, MaxUnavailable: &defaultUnavailable,
+		}
+	}
+	strategy.Type = appsv1.RollingUpdateDeploymentStrategyType
+	if surge != nil {
+		strategy.RollingUpdate.MaxSurge = surge
+	}
+	if unavailable != nil {
+		strategy.RollingUpdate.MaxUnavailable = unavailable
+	}
 }
 
 func (h *Handler) ScaleDeployment(c *gin.Context) {
@@ -577,6 +625,8 @@ func (h *Handler) UpdateDeployment(c *gin.Context) {
 					continue
 				}
 				// Preserve fields that the graphical editor does not model.
+				updated.LivenessProbe = mergeEditedProbe(old.LivenessProbe, req.Containers[i].LivenessProbe)
+				updated.ReadinessProbe = mergeEditedProbe(old.ReadinessProbe, req.Containers[i].ReadinessProbe)
 				if updated.StartupProbe == nil {
 					updated.StartupProbe = old.StartupProbe
 				}
@@ -615,23 +665,7 @@ func (h *Handler) UpdateDeployment(c *gin.Context) {
 	}
 
 	// 更新滚动更新策略
-	if req.MaxSurge != nil || req.MaxUnavail != nil {
-		maxSurge := intstr.FromInt(1)
-		maxUnavail := intstr.FromInt(0)
-		if req.MaxSurge != nil {
-			maxSurge = intstr.FromInt(*req.MaxSurge)
-		}
-		if req.MaxUnavail != nil {
-			maxUnavail = intstr.FromInt(*req.MaxUnavail)
-		}
-		deployment.Spec.Strategy = appsv1.DeploymentStrategy{
-			Type: appsv1.RollingUpdateDeploymentStrategyType,
-			RollingUpdate: &appsv1.RollingUpdateDeployment{
-				MaxSurge:       &maxSurge,
-				MaxUnavailable: &maxUnavail,
-			},
-		}
-	}
+	applyRollingUpdate(&deployment.Spec.Strategy, req.MaxSurge, req.MaxUnavail)
 
 	// 更新调度配置
 	if req.Scheduling != nil {
@@ -788,8 +822,8 @@ type UpdateDeploymentRequest struct {
 	Replicas       *int32               `json:"replicas"`
 	Labels         map[string]string    `json:"labels"`
 	Annotations    map[string]string    `json:"annotations"`
-	MaxSurge       *int                 `json:"max_surge"`
-	MaxUnavail     *int                 `json:"max_unavailable"`
+	MaxSurge       *intstr.IntOrString  `json:"max_surge"`
+	MaxUnavail     *intstr.IntOrString  `json:"max_unavailable"`
 	Containers     []ContainerConfig    `json:"containers"`
 	InitContainers []ContainerConfig    `json:"init_containers"`
 	Volumes        []VolumeConfig       `json:"volumes"`
@@ -1115,15 +1149,16 @@ func (h *Handler) ListPods(c *gin.Context) {
 	}
 
 	type PodInfo struct {
-		Owner     string `json:"owner,omitempty"`
-		Name      string `json:"name"`
-		Namespace string `json:"namespace"`
-		Status    string `json:"status"`
-		Ready     string `json:"ready"`
-		Restarts  int32  `json:"restarts"`
-		Age       string `json:"age"`
-		Node      string `json:"node"`
-		IP        string `json:"ip"`
+		UID       types.UID `json:"uid"`
+		Owner     string    `json:"owner,omitempty"`
+		Name      string    `json:"name"`
+		Namespace string    `json:"namespace"`
+		Status    string    `json:"status"`
+		Ready     string    `json:"ready"`
+		Restarts  int32     `json:"restarts"`
+		Age       string    `json:"age"`
+		Node      string    `json:"node"`
+		IP        string    `json:"ip"`
 	}
 
 	allowed := authz.AllowedNamespaceSet(c)
@@ -1150,6 +1185,7 @@ func (h *Handler) ListPods(c *gin.Context) {
 			owner = ref.Kind + "/" + ref.Name
 		}
 		result = append(result, PodInfo{
+			UID:       p.UID,
 			Owner:     owner,
 			Name:      p.Name,
 			Namespace: p.Namespace,
@@ -3096,9 +3132,10 @@ type BatchOperationRequest struct {
 
 // ResourceRef 资源引用
 type ResourceRef struct {
-	Kind      string `json:"kind"`
-	Name      string `json:"name"`
-	Namespace string `json:"namespace"`
+	UID       types.UID `json:"uid,omitempty"`
+	Kind      string    `json:"kind"`
+	Name      string    `json:"name"`
+	Namespace string    `json:"namespace"`
 }
 
 // BatchOperation 批量操作
@@ -3176,17 +3213,21 @@ func (h *Handler) BatchOperation(c *gin.Context) {
 
 // batchDelete 批量删除
 func (h *Handler) batchDelete(ctx context.Context, client *k8s.ClusterClient, res ResourceRef) error {
+	opts := metav1.DeleteOptions{}
+	if res.UID != "" {
+		opts.Preconditions = &metav1.Preconditions{UID: &res.UID}
+	}
 	switch strings.ToLower(res.Kind) {
 	case "pod":
-		return client.Clientset.CoreV1().Pods(res.Namespace).Delete(ctx, res.Name, metav1.DeleteOptions{})
+		return client.Clientset.CoreV1().Pods(res.Namespace).Delete(ctx, res.Name, opts)
 	case "deployment":
-		return client.Clientset.AppsV1().Deployments(res.Namespace).Delete(ctx, res.Name, metav1.DeleteOptions{})
+		return client.Clientset.AppsV1().Deployments(res.Namespace).Delete(ctx, res.Name, opts)
 	case "service":
-		return client.Clientset.CoreV1().Services(res.Namespace).Delete(ctx, res.Name, metav1.DeleteOptions{})
+		return client.Clientset.CoreV1().Services(res.Namespace).Delete(ctx, res.Name, opts)
 	case "configmap":
-		return client.Clientset.CoreV1().ConfigMaps(res.Namespace).Delete(ctx, res.Name, metav1.DeleteOptions{})
+		return client.Clientset.CoreV1().ConfigMaps(res.Namespace).Delete(ctx, res.Name, opts)
 	case "secret":
-		return client.Clientset.CoreV1().Secrets(res.Namespace).Delete(ctx, res.Name, metav1.DeleteOptions{})
+		return client.Clientset.CoreV1().Secrets(res.Namespace).Delete(ctx, res.Name, opts)
 	default:
 		return fmt.Errorf("unsupported resource kind: %s", res.Kind)
 	}
@@ -3199,6 +3240,9 @@ func (h *Handler) batchRestart(ctx context.Context, client *k8s.ClusterClient, r
 		deploy, err := client.Clientset.AppsV1().Deployments(res.Namespace).Get(ctx, res.Name, metav1.GetOptions{})
 		if err != nil {
 			return err
+		}
+		if res.UID != "" && deploy.UID != res.UID {
+			return fmt.Errorf("同名应用已重新创建，请刷新后重新选择")
 		}
 		if deploy.Spec.Template.Annotations == nil {
 			deploy.Spec.Template.Annotations = make(map[string]string)

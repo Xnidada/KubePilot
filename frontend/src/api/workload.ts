@@ -23,8 +23,8 @@ export interface DeploymentDetail {
   labels: Record<string, string>
   annotations: Record<string, string>
   replicas: number
-  max_surge?: number
-  max_unavailable?: number
+  max_surge?: number | string
+  max_unavailable?: number | string
   containers: ContainerDetail[]
   volumes?: VolumeConfig[]
   node_selector?: Record<string, string>
@@ -51,6 +51,7 @@ export interface ContainerDetail {
 }
 
 export interface Pod {
+  uid?: string
   owner?: string
   name: string
   namespace: string
@@ -479,6 +480,7 @@ export const deleteHPA = (clusterId: number, namespace: string, name: string) =>
 // ==================== 批量操作 ====================
 
 export interface ResourceRef {
+  uid?: string
   kind: string
   name: string
   namespace: string

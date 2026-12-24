@@ -10,6 +10,7 @@ import {
 import type { ColumnsType } from 'antd/es/table'
 import { getServices, createService, deleteService, Service } from '../../api/workload'
 import { useWorkloadScope } from '../../hooks/useWorkloadScope'
+import { useAuthStore } from '../../stores/auth'
 import { clusterName } from '../apps/scope'
 import EditServiceModal from '../../components/EditServiceModal'
 import StatusTag from '../../components/StatusTag'
@@ -18,6 +19,9 @@ import { usePolling, hasTerminatingResource } from '../../hooks/usePolling'
 const { Title } = Typography
 
 const WorkloadServices: React.FC = () => {
+  const canCreate = useAuthStore(s => s.hasPermission('services', 'create'))
+  const canEdit = useAuthStore(s => s.hasPermission('services', 'edit'))
+  const canDelete = useAuthStore(s => s.hasPermission('services', 'delete'))
   const [services, setServices] = useState<Service[]>([])
   const [loading, setLoading] = useState(false)
   const { clusters, selectedCluster, selectedNamespace, namespaces, setSelectedCluster, setSelectedNamespace, label } = useWorkloadScope()
@@ -171,12 +175,12 @@ const WorkloadServices: React.FC = () => {
       width: 150,
       render: (_, record) => (
         <Space size="small">
-          <Tooltip title="编辑">
+          {canEdit && <Tooltip title="编辑">
             <Button type="link" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
-          </Tooltip>
-          <Tooltip title="删除">
+          </Tooltip>}
+          {canDelete && <Tooltip title="删除">
             <Button type="link" danger icon={<DeleteOutlined />} onClick={() => handleDelete(record)} />
-          </Tooltip>
+          </Tooltip>}
         </Space>
       ),
     },
@@ -212,19 +216,24 @@ const WorkloadServices: React.FC = () => {
           <Button icon={<SyncOutlined />} onClick={fetchServices}>
             刷新
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalVisible(true)}>
+          {canCreate && <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalVisible(true)}>
             创建
-          </Button>
+          </Button>}
         </Space>
       </div>
 
       <Card>
-        <Table columns={columns} dataSource={services} rowKey="name" loading={loading} />
+        <Table
+          columns={canEdit || canDelete ? columns : columns.filter(column => column.key !== 'action')}
+          dataSource={services}
+          rowKey="name"
+          loading={loading}
+        />
       </Card>
 
       <Modal
         title="创建 Service"
-        open={createModalVisible}
+        open={canCreate && createModalVisible}
         onCancel={() => {
           setCreateModalVisible(false)
           createForm.resetFields()
@@ -291,7 +300,7 @@ const WorkloadServices: React.FC = () => {
         </Form>
       </Modal>
 
-      {selectedService && (
+      {canEdit && selectedService && (
         <EditServiceModal
           visible={editModalVisible}
           onClose={() => {

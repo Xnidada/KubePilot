@@ -3,11 +3,12 @@ import {
   Modal, Table, Button, Space, message, Breadcrumb, Tooltip, Popconfirm, Upload
 } from 'antd'
 import {
-  FolderOutlined, FileOutlined, EditOutlined, DeleteOutlined,
+  FolderOutlined, FileOutlined, EditOutlined, EyeOutlined, DeleteOutlined,
   DownloadOutlined, ArrowUpOutlined, ReloadOutlined, UploadOutlined
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { get, post, del } from '../api/request'
+import { useAuthStore } from '../stores/auth'
 
 interface FileItem {
   name: string
@@ -35,6 +36,8 @@ const PodFileManager: React.FC<PodFileManagerProps> = ({
   podName,
   containerName,
 }) => {
+  const canEdit = useAuthStore(s => s.hasPermission('pods', 'edit'))
+  const canDelete = useAuthStore(s => s.hasPermission('pods', 'delete'))
   const [currentPath, setCurrentPath] = useState('/')
   const [files, setFiles] = useState<FileItem[]>([])
   const [loading, setLoading] = useState(false)
@@ -123,7 +126,7 @@ const PodFileManager: React.FC<PodFileManagerProps> = ({
   }
 
   const handleSaveFile = async () => {
-    if (!editFile) return
+    if (!canEdit || !editFile) return
     const filePath = currentPath === '/' ? `/${editFile.name}` : `${currentPath}/${editFile.name}`
     try {
       await post(`/clusters/${clusterId}/workloads/pods/${namespace}/${podName}/files/write`, {
@@ -139,6 +142,7 @@ const PodFileManager: React.FC<PodFileManagerProps> = ({
   }
 
   const handleDelete = async (name: string) => {
+    if (!canDelete) return
     const filePath = currentPath === '/' ? `/${name}` : `${currentPath}/${name}`
     try {
       await del(`/clusters/${clusterId}/workloads/pods/${namespace}/${podName}/files`, {
@@ -158,6 +162,7 @@ const PodFileManager: React.FC<PodFileManagerProps> = ({
   }
 
   const handleUpload = async (file: File) => {
+    if (!canEdit) return false
     const reader = new FileReader()
     reader.onload = async (e) => {
       const content = e.target?.result as string
@@ -210,17 +215,17 @@ const PodFileManager: React.FC<PodFileManagerProps> = ({
         if (record.isDir) return null
         return (
           <Space size="small">
-            <Tooltip title="编辑">
-              <Button type="link" icon={<EditOutlined />} onClick={() => handleReadFile(record.name)} />
+            <Tooltip title={canEdit ? '编辑' : '查看'}>
+              <Button type="link" icon={canEdit ? <EditOutlined /> : <EyeOutlined />} onClick={() => handleReadFile(record.name)} />
             </Tooltip>
             <Tooltip title="下载">
               <Button type="link" icon={<DownloadOutlined />} onClick={() => handleDownload(record.name)} />
             </Tooltip>
-            <Popconfirm title="确定删除？" onConfirm={() => handleDelete(record.name)}>
+            {canDelete && <Popconfirm title="确定删除？" onConfirm={() => handleDelete(record.name)}>
               <Tooltip title="删除">
                 <Button type="link" danger icon={<DeleteOutlined />} />
               </Tooltip>
-            </Popconfirm>
+            </Popconfirm>}
           </Space>
         )
       },
@@ -246,7 +251,7 @@ const PodFileManager: React.FC<PodFileManagerProps> = ({
             <Button icon={<ReloadOutlined />} onClick={() => fetchFiles(currentPath)}>
               刷新
             </Button>
-            <Upload
+            {canEdit && <Upload
               showUploadList={false}
               beforeUpload={handleUpload}
               accept="*"
@@ -254,7 +259,7 @@ const PodFileManager: React.FC<PodFileManagerProps> = ({
               <Button icon={<UploadOutlined />}>
                 上传文件
               </Button>
-            </Upload>
+            </Upload>}
             <Breadcrumb
               items={[
                 { title: <a onClick={() => fetchFiles('/')}>/</a> },
@@ -279,14 +284,17 @@ const PodFileManager: React.FC<PodFileManagerProps> = ({
 
       {/* Edit File Modal */}
       <Modal
-        title={`编辑文件: ${editFile?.name}`}
+        title={`${canEdit ? '编辑' : '查看'}文件 · ${editFile?.name ?? ''}`}
         open={editVisible}
         onCancel={() => setEditVisible(false)}
-        onOk={handleSaveFile}
+        onOk={canEdit ? handleSaveFile : undefined}
+        okText="保存"
+        footer={canEdit ? undefined : <Button onClick={() => setEditVisible(false)}>关闭</Button>}
         width={800}
       >
         <textarea
           value={editContent}
+          readOnly={!canEdit}
           onChange={(e) => setEditContent(e.target.value)}
           style={{
             width: '100%',

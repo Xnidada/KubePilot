@@ -30,6 +30,7 @@ import { useAuthStore } from '../stores/auth'
 import { listModules } from '../api/modules'
 import { useMode, useExpert } from '../stores/mode'
 import { useInterval } from '../hooks/useInterval'
+import { resolveMenuRoute } from './menuRoute'
 
 const { Header, Sider, Content } = Layout
 
@@ -52,6 +53,7 @@ const menuModuleMap: Record<string, string> = {
   '/appstore': 'appstore',
 }
 
+const dashboardItem = { key: '/dashboard', label: '仪表盘', icon: <DashboardOutlined /> }
 const appMenu: MenuProps['items'] = [
   { key: '/apps', label: '我的应用', icon: <AppstoreOutlined /> },
   { key: '/apps/new', label: '部署应用', icon: <RocketOutlined /> },
@@ -61,18 +63,15 @@ const appMenu: MenuProps['items'] = [
   { key: '/apps/releases', label: '发布记录', icon: <HistoryOutlined /> },
 ]
 const simpleMenu: MenuProps['items'] = [
+  dashboardItem,
   ...appMenu,
   {type:'divider'},
   { key:'/aiops/agent', label:'AI 助手', icon:<RobotOutlined /> },
   { key:'/system/backup', label:'备份与恢复', icon:<DatabaseOutlined /> },
 ]
 const menuItems: MenuProps['items'] = [
+  dashboardItem,
   { key:'/apps-center', label:'应用中心', icon:<AppstoreOutlined />, children:appMenu },
-  {
-    key: '/dashboard',
-    icon: <DashboardOutlined />,
-    label: '仪表盘',
-  },
   {
     key: '/clusters',
     icon: <ClusterOutlined />,
@@ -189,7 +188,7 @@ const menuItems: MenuProps['items'] = [
     type: 'divider',
   },
   {
-    key: '/monitor',
+    key: '/monitor-group',
     icon: <LineChartOutlined />,
     label: '监控',
     children: [
@@ -351,7 +350,36 @@ const menuPermissionMap: Record<string, { resource: string; action: string }> = 
   '/apps/domains': {resource:'ingresses', action:'view'},
   '/apps/registry': {resource:'secrets', action:'view'},
   '/apps/releases': {resource:'deployments', action:'view'},
+  '/clusters': { resource: 'clusters', action: 'view' },
+  '/workloads/deployments': { resource: 'deployments', action: 'view' },
+  '/workloads/statefulsets': { resource: 'statefulsets', action: 'view' },
+  '/workloads/daemonsets': { resource: 'daemonsets', action: 'view' },
+  '/workloads/replicasets': { resource: 'replicasets', action: 'view' },
+  '/workloads/pods': { resource: 'pods', action: 'view' },
+  '/workloads/jobs': { resource: 'jobs', action: 'view' },
+  '/workloads/cronjobs': { resource: 'cronjobs', action: 'view' },
+  '/workloads/hpas': { resource: 'hpas', action: 'view' },
+  '/workloads/services': { resource: 'services', action: 'view' },
+  '/workloads/ingresses': { resource: 'ingresses', action: 'view' },
   '/workloads/gateway-api': { resource: 'custom_resources', action: 'view' },
+  '/workloads/networkpolicies': { resource: 'networkpolicies', action: 'view' },
+  '/storage/storageclasses': { resource: 'storageclasses', action: 'view' },
+  '/storage/pvs': { resource: 'pvs', action: 'view' },
+  '/storage/pvcs': { resource: 'pvcs', action: 'view' },
+  '/workloads/configmaps': { resource: 'configmaps', action: 'view' },
+  '/workloads/secrets': { resource: 'secrets', action: 'view' },
+  '/workloads/namespaces': { resource: 'namespaces', action: 'view' },
+  '/workloads/crds': { resource: 'crds', action: 'view' },
+  '/monitor/dashboard': { resource: 'metrics', action: 'view' },
+  '/monitor/node-pressure': { resource: 'nodes', action: 'view' },
+  '/monitor/cost': { resource: 'cost', action: 'view' },
+  '/monitor/alerts': { resource: 'alerts', action: 'view' },
+  '/monitor': { resource: 'events', action: 'view' },
+  '/ops/events': { resource: 'events', action: 'view' },
+  '/ops/resource-graph': { resource: 'operations', action: 'view' },
+  '/ops/idle-resources': { resource: 'operations', action: 'view' },
+  '/workloads/env-clone': { resource: 'namespaces', action: 'execute' },
+  '/workloads/gpu': { resource: 'nodes', action: 'view' },
   '/system/users': { resource: 'users', action: 'view' },
   '/system/user-groups': { resource: 'user_groups', action: 'view' },
   '/system/roles': { resource: 'roles', action: 'view' },
@@ -443,7 +471,11 @@ const MainLayout: React.FC = () => {
         })
         .filter(Boolean) as MenuProps['items']
     }
-    return filterItems(expert ? menuItems : simpleMenu)
+    const visible = filterItems(expert ? menuItems : simpleMenu)
+    // 整组入口被隐藏后，去掉相邻或悬空的分隔线。
+    return visible?.filter((item, i, items) => item?.type !== 'divider' || (
+      i > 0 && items[i - 1]?.type !== 'divider' && items.slice(i + 1).some(next => next?.type !== 'divider')
+    ))
   }, [expert, hasPermission, user, enabledModules, unhealthyCount, warnedCount])
 
   const handleMenuClick: MenuProps['onClick'] = ({ key }) => {
@@ -483,62 +515,21 @@ const MainLayout: React.FC = () => {
     },
   ]
 
-  const getSelectedKeys = () => {
-    const path = location.pathname
-    if (path.startsWith('/apps/detail/')) return ['/apps']
-    if (path.startsWith('/workloads/')) {
-      return [path]
+  const { selectedKeys, openKeys: routeGroups } = resolveMenuRoute(visibleMenuItems, location.pathname)
+  const [openKeys, setOpenKeys] = useState(routeGroups)
+  const selectedKey = selectedKeys[0]
+  const visibleOpenKeys = openKeys.filter(key =>
+    visibleMenuItems?.some(item => item && 'children' in item && item.children?.length && item.key === key)
+  )
+
+  // 模块健康状态会定时刷新，仅在导航或当前菜单可见性变化时自动展开。
+  useEffect(() => {
+    if (!expert) {
+      setOpenKeys([])
+    } else if (selectedKey) {
+      setOpenKeys(previous => [...new Set([...previous, ...routeGroups])])
     }
-    return [path]
-  }
-
-  const getOpenKeys = () => {
-    const path = location.pathname
-    const keys: string[] = []
-
-    // 根据路径判断应该展开哪个菜单组
-    const menuGroupMap: { [key: string]: string[] } = {
-      '/apps': ['/apps-center'],
-      '/appstore': ['/apps-center'],
-      '/workloads/deployments': ['/workloads'],
-      '/workloads/statefulsets': ['/workloads'],
-      '/workloads/daemonsets': ['/workloads'],
-      '/workloads/replicasets': ['/workloads'],
-      '/workloads/pods': ['/workloads'],
-      '/workloads/jobs': ['/workloads'],
-      '/workloads/cronjobs': ['/workloads'],
-      '/workloads/hpas': ['/workloads'],
-      '/workloads/gpu': ['/workloads'],
-      '/workloads/env-clone': ['/workloads'],
-      '/workloads/networkpolicies': ['/network'],
-      '/monitor/cost': ['/monitor'],
-      '/monitor/alerts': ['/monitor'],
-      '/workloads/services': ['/network'],
-      '/workloads/ingresses': ['/network'],
-      '/workloads/gateway-api': ['/network'],
-      '/workloads/configmaps': ['/config'],
-      '/workloads/secrets': ['/config'],
-      '/workloads/namespaces': ['/cluster-resources'],
-      '/workloads/crds': ['/cluster-resources'],
-      '/cluster/inspection': ['/cluster-resources'],
-      '/cluster/event-forward': ['/cluster-resources'],
-      '/storage': ['/storage'],
-      '/monitor': ['/monitor'],
-      '/aiops': ['/aiops'],
-      '/scheduler': ['/scheduler'],
-      '/ops': ['/ops'],
-      '/system': ['/system'],
-    }
-
-    for (const [prefix, groups] of Object.entries(menuGroupMap)) {
-      if (path.startsWith(prefix)) {
-        keys.push(...groups)
-        break
-      }
-    }
-
-    return keys
-  }
+  }, [expert, location.pathname, selectedKey])
 
   return (
     <Layout className="kp-layout" style={{ minHeight: '100vh' }}>
@@ -571,11 +562,12 @@ const MainLayout: React.FC = () => {
           {collapsed ? 'KP' : 'KubePilot'}
         </div>
         <Menu
-          key={expert ? 'expert' : 'simple'}
+          key={`${expert ? 'expert' : 'simple'}-${collapsed ? 'popup' : 'inline'}`}
           theme="dark"
           mode="inline"
-          selectedKeys={getSelectedKeys()}
-          defaultOpenKeys={getOpenKeys()}
+          selectedKeys={selectedKeys}
+          openKeys={collapsed ? undefined : visibleOpenKeys}
+          onOpenChange={collapsed ? undefined : setOpenKeys}
           items={visibleMenuItems}
           onClick={handleMenuClick}
         />
@@ -605,8 +597,9 @@ const MainLayout: React.FC = () => {
               options={[{label:'简洁模式',value:'simple'}, {label:'专业模式',value:'expert'}]}
               onChange={mode => {
                 toggle(mode === 'expert')
-                if (mode === 'simple' && !location.pathname.startsWith('/apps')) navigate('/apps')
-                if (mode === 'expert' && location.pathname === '/apps') navigate('/dashboard')
+                if (mode === 'simple' && (!selectedKey || !simpleMenu.some(item => item?.key === selectedKey))) {
+                  navigate('/dashboard')
+                }
               }} />}
             <Tooltip title="GitHub">
               <Button

@@ -1,7 +1,9 @@
 import { Button, Divider, Form, Input, InputNumber, Select, Space, Switch } from 'antd'
 import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons'
+import type { ContainerDetail } from '../api/workload'
+import { readOnlyProbe } from './deploymentEdit'
 
-export default function DeploymentContainerFields({ index }: { index: number }) {
+export default function DeploymentContainerFields({ index, existing }: { index: number; existing?: ContainerDetail[] }) {
   const form = Form.useFormInstance()
   const volumes = Form.useWatch('volumes', { form, preserve: true }) || []
   return (
@@ -65,6 +67,12 @@ export default function DeploymentContainerFields({ index }: { index: number }) 
             {({ getFieldValue }) => {
               const value = (suffix: string) => getFieldValue(['containers', index, kind + suffix])
               if (!value('_probe_enabled')) return null
+              const container = existing?.find((c) => c.name === getFieldValue(['containers', index, 'name']))
+              const probe = kind === 'liveness' ? container?.liveness_probe : container?.readiness_probe
+              if (readOnlyProbe(probe)) {
+                const label = probe?.probe_type === 'exec' ? '命令' : probe?.probe_type === 'grpc' ? 'gRPC' : '命名端口'
+                return <span>保留现有{label}探针，详细配置请在 YAML 中编辑。</span>
+              }
               const type = value('_probe_type') || 'http'
               return (
                 <>

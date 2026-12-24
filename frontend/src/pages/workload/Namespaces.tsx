@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Card,
   Table,
@@ -27,7 +27,8 @@ import {
 import type { ColumnsType } from 'antd/es/table'
 import { getNamespaceDetail, createNamespace, deleteNamespace, NamespaceDetail } from '../../api/resources'
 import { getClusterList, Cluster } from '../../api/cluster'
-import { getNamespaces, Namespace } from '../../api/workload'
+import { getNamespaceNames, getNamespaces, Namespace } from '../../api/workload'
+import { useAuthStore } from '../../stores/auth'
 import StatusTag from '../../components/StatusTag'
 import { usePolling, hasTerminatingResource } from '../../hooks/usePolling'
 
@@ -38,6 +39,9 @@ const NamespaceManagement: React.FC = () => {
   const [loading, setLoading] = useState(false)
   const [clusters, setClusters] = useState<Cluster[]>([])
   const [selectedCluster, setSelectedCluster] = useState<number>(0)
+  const clusterWide = clusters.find(cluster => cluster.id === selectedCluster)?.cluster_wide === true
+  const can = useAuthStore(s => s.hasPermission)
+  const sequence = useRef(0)
   const [createModalVisible, setCreateModalVisible] = useState(false)
   const [detailModalVisible, setDetailModalVisible] = useState(false)
   const [selectedNS, setSelectedNS] = useState<NamespaceDetail | null>(null)
@@ -48,10 +52,14 @@ const NamespaceManagement: React.FC = () => {
   }, [])
 
   useEffect(() => {
+    setNamespaces([])
+    setDetailModalVisible(false)
+    setCreateModalVisible(false)
     if (selectedCluster) {
       fetchNamespaces()
     }
-  }, [selectedCluster])
+    return () => { sequence.current++ }
+  }, [selectedCluster, clusterWide])
 
   const fetchClusters = async () => {
     try {
@@ -66,14 +74,18 @@ const NamespaceManagement: React.FC = () => {
   }
 
   const fetchNamespaces = async () => {
+    if (!selectedCluster) return
+    const id = ++sequence.current
     setLoading(true)
     try {
-      const res = await getNamespaces(selectedCluster)
-      setNamespaces(res.data || [])
+      const rows = clusterWide
+        ? (await getNamespaces(selectedCluster)).data
+        : (await getNamespaceNames(selectedCluster)).data.map(name => ({ name, age: '', status: '' }))
+      if (id === sequence.current) setNamespaces(rows || [])
     } catch (error) {
       console.error('Failed to fetch namespaces:', error)
     } finally {
-      setLoading(false)
+      if (id === sequence.current) setLoading(false)
     }
   }
 
@@ -141,6 +153,7 @@ const NamespaceManagement: React.FC = () => {
     },
     {
       title: '状态',
+      hidden: !clusterWide,
       dataIndex: 'status',
       key: 'status',
       render: (status: string) => <StatusTag status={status} />,
@@ -156,11 +169,13 @@ const NamespaceManagement: React.FC = () => {
     },
     {
       title: '年龄',
+      hidden: !clusterWide,
       dataIndex: 'age',
       key: 'age',
     },
     {
       title: '操作',
+      hidden: !clusterWide,
       key: 'action',
       width: 150,
       render: (_: any, record: Namespace) => (
@@ -168,7 +183,7 @@ const NamespaceManagement: React.FC = () => {
           <Tooltip title="查看详情">
             <Button type="link" icon={<EyeOutlined />} onClick={() => handleViewDetail(record.name)} />
           </Tooltip>
-          {!record.name.startsWith('kube-') && record.name !== 'default' && (
+          {can('namespaces', 'delete') && !record.name.startsWith('kube-') && record.name !== 'default' && (
             <Popconfirm title="确定删除吗？删除后该命名空间下的所有资源将被删除！" onConfirm={() => handleDelete(record.name)}>
               <Tooltip title="删除">
                 <Button type="link" danger icon={<DeleteOutlined />} />
@@ -193,11 +208,14 @@ const NamespaceManagement: React.FC = () => {
             options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
           />
           <Button icon={<SyncOutlined />} onClick={fetchNamespaces}>刷新</Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalVisible(true)}>创建命名空间</Button>
+          {clusterWide && can('namespaces', 'create') && (
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalVisible(true)}>创建命名空间</Button>
+          )}
         </Space>
       </div>
 
       <Card>
+        {!!selectedCluster && !clusterWide && <Text type="secondary">仅列出当前账号获授权的命名空间。</Text>}
         <Table
           columns={columns}
           dataSource={namespaces}

@@ -1,6 +1,6 @@
 import { useLocation } from 'react-router-dom'
 import { allClusters } from '../apps/scope'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import {
   Card,
   Form,
@@ -32,7 +32,8 @@ import {
 } from '@ant-design/icons'
 import { diagnoseResource, DiagnosisResponse, analyzeLogs, AnalyzeLogsResponse } from '../../api/aiops'
 import { Cluster } from '../../api/cluster'
-import { getNamespaceNames, getPods, getDeployments, getServices, getNodes } from '../../api/workload'
+import { getNamespaceNames } from '../../api/workload'
+import { diagnosisTarget, loadDiagnosisNames, resourceTypes } from './diagnosisResources'
 import MarkdownRenderer from '../../components/MarkdownRenderer'
 import { AIReadOnlyBanner } from '../../components/AIReadOnlyBanner'
 import { useAuthStore } from '../../stores/auth'
@@ -40,119 +41,92 @@ import { useAuthStore } from '../../stores/auth'
 const { Title, Text } = Typography
 const { TextArea } = Input
 
-const resourceTypes = [
-  { label: 'Pod', value: 'pod' },
-  { label: 'Deployment', value: 'deployment' },
-  { label: 'Service', value: 'service' },
-  { label: 'Node', value: 'node' },
-  { label: 'StatefulSet', value: 'statefulset' },
-  { label: 'ConfigMap', value: 'configmap' },
-  { label: 'Secret', value: 'secret' },
-  { label: 'Ingress', value: 'ingress' },
-  { label: 'PersistentVolume', value: 'pv' },
-  { label: 'PersistentVolumeClaim', value: 'pvc' },
-]
-
 const AIDiagnosis: React.FC = () => {
   const { hasPermission } = useAuthStore()
   const canExecute = hasPermission('aiops', 'execute')
   const [form] = Form.useForm()
-  const [logForm] = Form.useForm()
   const [loading, setLoading] = useState(false)
   const location = useLocation()
-  const requested = location.state as {type?: string; name?: string; container?:string; mode?:string}|null
-  const [mode, setMode] = useState<string>(requested?.mode==='logs'?'logs':'problem')
+  const requested = location.state as { type?: string; name?: string; container?: string; mode?: string } | null
+  const [mode, setMode] = useState(requested?.mode === 'logs' ? 'logs' : 'problem')
   const [result, setResult] = useState<DiagnosisResponse | null>(null)
   const [logResult, setLogResult] = useState<AnalyzeLogsResponse | null>(null)
+  const [reviewLogs, setReviewLogs] = useState(false)
   const [clusters, setClusters] = useState<Cluster[]>([])
-  const [namespaces, setNamespaces] = useState<string[]>([])
-  const [resourceNames, setResourceNames] = useState<string[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [selectedResourceType, setSelectedResourceType] = useState<string>('pod')
-  const [selectedNamespace, setSelectedNamespace] = useState<string>('')
+  const [spaces, setSpaces] = useState<{ id: number; names: string[] }>()
+  const clusterId: number | undefined = Form.useWatch('cluster_id', form)
+  const namespace: string | undefined = Form.useWatch('namespace', form)
+  const resourceType: string | undefined = Form.useWatch('resource_type', { form, preserve: true })
+  const isNode = mode === 'problem' && resourceType === 'node'
+  const namespaces = spaces?.id === clusterId ? spaces?.names : undefined
+  const target = useMemo(
+    () => diagnosisTarget(
+      mode, resourceType, clusterId, namespace && namespaces?.includes(namespace) ? namespace : undefined,
+    ),
+    [mode, resourceType, clusterId, namespace, namespaces],
+  )
+  const [candidates, setCandidates] = useState<{ target: typeof target; names: string[] }>()
+  const names = candidates?.target === target ? candidates?.names : undefined
 
   useEffect(() => {
-    fetchClusters()
-  }, [])
-
-  const fetchClusters = async () => {
-    try {
-      const list=await allClusters()
+    let active = true
+    allClusters().then((list) => {
+      if (!active) return
       setClusters(list)
-      const params=new URLSearchParams(location.search)
-      const clusterId=Number(params.get('cluster'))
-      const namespace=params.get('ns')||''
-      if(requested?.name&&namespace&&list.some(v=>v.id===clusterId)){
-        const type=requested.type||'pod'
-        setSelectedCluster(clusterId);setSelectedNamespace(namespace);setSelectedResourceType(type)
-        const data={cluster_id:clusterId,namespace,resource_name:requested.name,resource_type:type,container:requested.container}
-        if(requested.mode==='logs')logForm.setFieldsValue(data)
-        else form.setFieldsValue(data)
-        void fetchNamespaces(clusterId); void fetchResourceNames(clusterId,type,namespace)
-      }
-    } catch (error) {
-      console.error('Failed to fetch clusters:', error)
-    }
+      const params = new URLSearchParams(location.search)
+      const id = Number(params.get('cluster'))
+      const ns = params.get('ns')
+      if (!requested?.name || !ns || !list.some((c) => c.id === id)) return
+      form.setFieldsValue({
+        cluster_id: id, namespace: ns, resource_type: requested.type || 'pod',
+        resource_name: requested.name, container: requested.container,
+      })
+    }).catch(() => {
+      if (active) message.error('读取集群失败，请刷新重试')
+    })
+    return () => { active = false }
+  }, [form, location.search, requested])
+
+  useEffect(() => {
+    if (!clusterId) return
+    let active = true
+    setSpaces(undefined)
+    getNamespaceNames(clusterId).then((res) => {
+      if (active) setSpaces({ id: clusterId, names: res.data || [] })
+    }).catch(() => {
+      if (active) setSpaces({ id: clusterId, names: [] })
+    })
+    return () => { active = false }
+  }, [clusterId])
+
+  useEffect(() => {
+    if (!target) return
+    let active = true
+    loadDiagnosisNames(target).then((list) => {
+      if (active) setCandidates({ target, names: list })
+    }).catch(() => {
+      if (active) setCandidates({ target, names: [] })
+    })
+    return () => { active = false }
+  }, [target])
+
+  const clearResource = () => {
+    setReviewLogs(!!form.getFieldValue('logs'))
+    form.setFieldsValue({ resource_name: undefined, container: '' })
+    setResult(null)
+    setLogResult(null)
   }
 
-  const fetchNamespaces = async (clusterId: number) => {
-    try {
-      const res = await getNamespaceNames(clusterId)
-      setNamespaces(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch namespaces:', error)
-    }
-  }
-
-  const fetchResourceNames = async (clusterId: number, resourceType: string, namespace?: string) => {
-    try {
-      let names: string[] = []
-      switch (resourceType) {
-        case 'pod':
-          const podsRes = await getPods(clusterId, namespace)
-          names = (podsRes.data || []).map((p: any) => p.name)
-          break
-        case 'deployment':
-          const deploysRes = await getDeployments(clusterId, namespace)
-          names = (deploysRes.data || []).map((d: any) => d.name)
-          break
-        case 'service':
-          const svcsRes = await getServices(clusterId, namespace)
-          names = (svcsRes.data || []).map((s: any) => s.name)
-          break
-        case 'node':
-          const nodesRes = await getNodes(clusterId)
-          names = (nodesRes.data || []).map((n: any) => n.name)
-          break
-      }
-      setResourceNames(names)
-    } catch (error) {
-      console.error('Failed to fetch resource names:', error)
-    }
-  }
-
-  const handleClusterChange = (clusterId: number) => {
-    setSelectedCluster(clusterId)
-    setSelectedNamespace('')
-    const current=mode==='logs'?logForm:form
-    current.setFieldsValue({namespace:undefined,resource_name:undefined,container:undefined})
-    fetchNamespaces(clusterId)
-    fetchResourceNames(clusterId, selectedResourceType, "")
-  }
-
-  const handleResourceTypeChange = (resourceType: string) => {
-    setSelectedResourceType(resourceType)
-    if (selectedCluster) {
-      fetchResourceNames(selectedCluster, resourceType, selectedNamespace)
-    }
-  }
-
-  const handleNamespaceChange = (namespace: string) => {
-    setSelectedNamespace(namespace)
-    const current=mode==='logs'?logForm:form
-    current.setFieldsValue({resource_name:undefined,container:undefined})
-    if (selectedCluster) {
-      fetchResourceNames(selectedCluster, selectedResourceType, namespace)
+  const handleChange = (changed: Record<string, unknown>) => {
+    if ('logs' in changed) setReviewLogs(false)
+    if ('cluster_id' in changed) form.setFieldValue('namespace', undefined)
+    if ('cluster_id' in changed || 'resource_type' in changed || 'namespace' in changed) {
+      clearResource()
+    } else if ('resource_name' in changed || 'container' in changed) {
+      setReviewLogs(!!form.getFieldValue('logs'))
+      if ('resource_name' in changed) form.setFieldValue('container', '')
+      setResult(null)
+      setLogResult(null)
     }
   }
 
@@ -171,7 +145,7 @@ const AIDiagnosis: React.FC = () => {
         cluster_id: values.cluster_id,
         resource_type: values.resource_type,
         resource_name: values.resource_name,
-        namespace: values.namespace,
+        namespace: target?.namespace,
         problem: values.problem || '', // 问题描述可选
       })
 
@@ -190,6 +164,7 @@ const AIDiagnosis: React.FC = () => {
 
   // 日志问诊
   const handleLogSubmit = async (values: any) => {
+    if (reviewLogs) return
     if (!canExecute) {
       message.warning('当前为只读权限，无法执行日志问诊')
       return
@@ -202,7 +177,7 @@ const AIDiagnosis: React.FC = () => {
       const res = await analyzeLogs({
         cluster_id: values.cluster_id,
         resource_name: values.resource_name,
-        namespace: values.namespace || 'default',
+        namespace: values.namespace,
         container: values.container,
         lines: values.lines || 100,
         logs: values.logs,
@@ -452,10 +427,10 @@ const AIDiagnosis: React.FC = () => {
         <Title level={4} style={{ margin: 0 }}>🔍 AI 智能诊断</Title>
         <Segmented
           value={mode}
+          disabled={loading}
           onChange={(val) => {
             setMode(val as string)
-            setResult(null)
-            setLogResult(null)
+            clearResource()
           }}
           options={[
             {
@@ -470,221 +445,172 @@ const AIDiagnosis: React.FC = () => {
         />
       </div>
 
-      {/* 问题诊断模式 */}
-      {mode === 'problem' && (
-        <Card>
-          <Form
-            form={form}
-            layout="vertical"
-            onFinish={handleSubmit}
-          >
-            <Row gutter={16}>
-              <Col span={8}>
-                <Form.Item
-                  name="cluster_id"
-                  label="集群"
-                  rules={[{ required: true, message: '请选择集群' }]}
-                >
-                  <Select
-                    placeholder="选择集群"
-                    options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
-                    onChange={handleClusterChange}
-                  />
+      <Card>
+        <Form
+          form={form}
+          layout="vertical"
+          initialValues={{ resource_type: 'pod' }}
+          disabled={loading}
+          onValuesChange={handleChange}
+          onFinish={mode === 'logs' ? handleLogSubmit : handleSubmit}
+        >
+          <Row gutter={16}>
+            <Col xs={24} md={mode === 'logs' ? 12 : 8}>
+              <Form.Item name="cluster_id" label="集群" rules={[{ required: true, message: '请选择集群' }]}>
+                <Select
+                  placeholder="选择集群"
+                  options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
+                />
+              </Form.Item>
+            </Col>
+            {mode === 'problem' && (
+              <Col xs={24} md={8}>
+                <Form.Item name="resource_type" label="资源类型" rules={[{ required: true, message: '请选择资源类型' }]}>
+                  <Select placeholder="选择资源类型" options={resourceTypes} />
                 </Form.Item>
               </Col>
-              <Col span={8}>
-                <Form.Item
-                  name="resource_type"
-                  label="资源类型"
-                  rules={[{ required: true, message: '请选择资源类型' }]}
-                >
-                  <Select
-                    placeholder="选择资源类型"
-                    options={resourceTypes}
-                    onChange={handleResourceTypeChange}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item
-                  name="namespace"
-                  label="命名空间"
-                >
-                  <Select
-                    placeholder="选择命名空间（可选）"
-                    allowClear
-                    showSearch
-                    options={namespaces.map(ns => ({ label: ns, value: ns }))}
-                    onChange={handleNamespaceChange}
-                  />
-                </Form.Item>
-              </Col>
-            </Row>
-
-            <Form.Item
-              name="resource_name"
-              label="资源名称"
-              rules={[{ required: true, message: '请输入资源名称' }]}
-            >
-              <Select
-                placeholder="输入或选择资源名称"
-                showSearch
-                allowClear
-                options={resourceNames.map(name => ({ label: name, value: name }))}
-                dropdownRender={(menu) => menu}
-                mode={undefined}
-                filterOption={(input, option) =>
-                  (option?.label ?? '').toLowerCase().includes(input.toLowerCase())
-                }
-              />
-            </Form.Item>
-
-            <Alert
-              message="提示"
-              description="问题描述为可选项。如果不填写，AI 将自动获取资源的 describe 信息进行全面分析。"
-              type="info"
-              showIcon
-              icon={<InfoCircleOutlined />}
-              style={{ marginBottom: 16 }}
-            />
-
-            <Form.Item
-              name="problem"
-              label="问题描述（可选）"
-            >
-              <TextArea
-                rows={4}
-                placeholder="请详细描述遇到的问题，例如：&#10;- Pod 一直 CrashLoopBackOff&#10;- Deployment 部署失败&#10;- 节点 NotReady&#10;&#10;留空则 AI 自动分析资源状态"
-              />
-            </Form.Item>
-
-            <Form.Item>
-              <Button
-                type="primary"
-                htmlType="submit"
-                icon={<SearchOutlined />}
-                loading={loading}
-                size="large"
-                disabled={!canExecute}
-              >
-                开始诊断
-              </Button>
-            </Form.Item>
-          </Form>
-        </Card>
-      )}
-
-      {/* 日志问诊模式 */}
-      {mode === 'logs' && (
-        <Card>
-          <Form
-            form={logForm}
-            layout="vertical"
-            onFinish={handleLogSubmit}
-          >
-            <Row gutter={16}>
-              <Col span={8}>
-                <Form.Item
-                  name="cluster_id"
-                  label="集群"
-                  rules={[{ required: true, message: '请选择集群' }]}
-                >
-                  <Select
-                    placeholder="选择集群"
-                    options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
-                    onChange={handleClusterChange}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item
-                  name="resource_name"
-                  label="Pod 名称"
-                  rules={[{ required: true, message: '请输入 Pod 名称' }]}
-                >
-                  <Select
-                    placeholder="输入或选择 Pod 名称"
-                    showSearch
-                    options={resourceNames.map(name => ({ label: name, value: name }))}
-                    filterOption={(input, option) =>
-                      (option?.label ?? '').toLowerCase().includes(input.toLowerCase())
-                    }
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item
-                  name="namespace"
-                  label="命名空间"
-                  initialValue="default"
-                >
+            )}
+            {!isNode && (
+              <Col xs={24} md={mode === 'logs' ? 12 : 8}>
+                <Form.Item name="namespace" label="命名空间" rules={[{ required: true, message: '请选择命名空间' }]}>
                   <Select
                     placeholder="选择命名空间"
                     allowClear
-                    options={namespaces.map(ns => ({ label: ns, value: ns }))}
+                    showSearch
+                    disabled={loading || !clusterId}
+                    loading={!!clusterId && !namespaces}
+                    notFoundContent="没有可选的命名空间"
+                    options={(namespaces || []).map(ns => ({ label: ns, value: ns }))}
                   />
                 </Form.Item>
               </Col>
-            </Row>
+            )}
+          </Row>
+          <Form.Item
+            name="resource_name"
+            label={mode === 'logs' ? 'Pod 名称' : '资源名称'}
+            rules={[
+              { required: true, message: '请选择资源名称' },
+              { validator: async (_, name) => {
+                if (name && !names?.includes(name)) throw new Error('请核对当前环境，重新选择可用资源')
+              } },
+            ]}
+          >
+            <Select
+              placeholder={mode === 'logs' ? '搜索或选择 Pod 名称' : '搜索或选择资源名称'}
+              showSearch
+              allowClear
+              disabled={loading || !target}
+              loading={!!target && !names}
+              notFoundContent={names ? '没有符合条件的资源' : '正在读取资源'}
+              options={(names || []).map(name => ({ label: name, value: name }))}
+            />
+          </Form.Item>
 
-            <Row gutter={16}>
-              <Col span={8}>
-                <Form.Item
-                  name="container"
-                  label="容器名称（可选）"
-                >
-                  <Input placeholder="留空使用第一个容器" />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item
-                  name="lines"
-                  label="日志行数"
-                  initialValue={100}
-                >
-                  <Select
-                    options={[
-                      { label: '50 行', value: 50 },
-                      { label: '100 行', value: 100 },
-                      { label: '200 行', value: 200 },
-                      { label: '500 行', value: 500 },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item label=" " name="auto_fetch">
-                  <Text type="secondary">留空下方日志内容将自动从集群获取</Text>
-                </Form.Item>
-              </Col>
-            </Row>
-
-            <Form.Item
-              name="logs"
-              label="日志内容（可选，留空自动获取）"
-            >
-              <TextArea
-                rows={6}
-                placeholder="粘贴日志内容，或留空自动从集群获取..."
-                style={{ fontFamily: 'monospace' }}
+          {mode === 'problem' ? (
+            <>
+              <Alert
+                message="提示"
+                description="问题描述为可选项。如果不填写，AI 将自动获取资源的 describe 信息进行全面分析。"
+                type="info"
+                showIcon
+                icon={<InfoCircleOutlined />}
+                style={{ marginBottom: 16 }}
               />
-            </Form.Item>
 
-            <Form.Item>
-              <Button
-                type="primary"
-                htmlType="submit"
-                icon={<BugOutlined />}
-                loading={loading}
-                size="large"
-                disabled={!canExecute}
+              <Form.Item
+                name="problem"
+                label="问题描述（可选）"
               >
-                开始分析
-              </Button>
-            </Form.Item>
-          </Form>
-        </Card>
-      )}
+                <TextArea
+                  rows={4}
+                  placeholder="请详细描述遇到的问题，例如：&#10;- Pod 一直 CrashLoopBackOff&#10;- Deployment 部署失败&#10;- 节点 NotReady&#10;&#10;留空则 AI 自动分析资源状态"
+                />
+              </Form.Item>
+
+              <Form.Item>
+                <Button
+                  type="primary"
+                  htmlType="submit"
+                  icon={<SearchOutlined />}
+                  loading={loading}
+                  size="large"
+                  disabled={!canExecute}
+                >
+                  开始诊断
+                </Button>
+              </Form.Item>
+            </>
+          ) : (
+            <>
+              <Row gutter={16}>
+                <Col span={8}>
+                  <Form.Item
+                    name="container"
+                    label="容器名称（可选）"
+                  >
+                    <Input placeholder="留空使用第一个容器" />
+                  </Form.Item>
+                </Col>
+                <Col span={8}>
+                  <Form.Item
+                    name="lines"
+                    label="日志行数"
+                    initialValue={100}
+                  >
+                    <Select
+                      options={[
+                        { label: '50 行', value: 50 },
+                        { label: '100 行', value: 100 },
+                        { label: '200 行', value: 200 },
+                        { label: '500 行', value: 500 },
+                      ]}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col span={8}>
+                  <Form.Item label=" ">
+                    <Text type="secondary">留空下方日志内容将自动从集群获取</Text>
+                  </Form.Item>
+                </Col>
+              </Row>
+
+              <Form.Item
+                name="logs"
+                label="日志内容（可选，留空自动获取）"
+              >
+                <TextArea
+                  rows={6}
+                  placeholder="粘贴日志内容，或留空自动从集群获取..."
+                  style={{ fontFamily: 'monospace' }}
+                />
+              </Form.Item>
+
+              {reviewLogs && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message="诊断目标已切换。请核对粘贴的日志，或清空内容以读取当前 Pod 的日志。"
+                  action={<Button onClick={() => setReviewLogs(false)}>使用已粘贴的日志</Button>}
+                  style={{ marginBottom: 16 }}
+                />
+              )}
+              <Form.Item>
+                <Button
+                  type="primary"
+                  htmlType="submit"
+                  icon={<BugOutlined />}
+                  loading={loading}
+                  size="large"
+                  disabled={!canExecute || reviewLogs}
+                >
+                  开始分析
+                </Button>
+              </Form.Item>
+            </>
+          )}
+        </Form>
+      </Card>
 
       {loading && (
         <Card style={{ marginTop: 24, textAlign: 'center' }}>
