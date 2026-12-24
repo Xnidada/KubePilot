@@ -146,7 +146,6 @@ const Dashboard: React.FC = () => {
     <div>
       <Space wrap style={{marginBottom: 18}}>
         <Title level={4} style={{margin:0}}>仪表盘</Title>
-        {canViewDeployments && <Button type="primary" onClick={()=>navigate('/apps')}>进入应用中心</Button>}
         {selected && <Text type="secondary">{selected.display_name || selected.name} · {fullMetrics ? '集群统计' : '仅统计已授权的工作负载'}</Text>}
         {!loading && clusterTotal === 0 && <Text>暂无可用环境，请接入集群或联系管理员开通授权。</Text>}
       </Space>
