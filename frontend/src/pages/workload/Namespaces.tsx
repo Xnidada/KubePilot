@@ -197,9 +197,9 @@ const NamespaceManagement: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div className="kp-resource-toolbar">
         <Title level={4}>命名空间管理</Title>
-        <Space>
+        <Space wrap>
           <Select
             value={selectedCluster}
             onChange={setSelectedCluster}
@@ -217,6 +217,7 @@ const NamespaceManagement: React.FC = () => {
       <Card>
         {!!selectedCluster && !clusterWide && <Text type="secondary">仅列出当前账号获授权的命名空间。</Text>}
         <Table
+          scroll={{ x: 'max-content' }}
           columns={columns}
           dataSource={namespaces}
           rowKey="name"

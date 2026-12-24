@@ -245,6 +245,7 @@ const Dashboard: React.FC = () => {
         <Col xs={24} lg={16}>
           <Card title="集群列表" loading={loading}>
             <Table
+              scroll={{ x: 'max-content' }}
               columns={canViewClusters ? columns : columns.slice(0, 2)}
               dataSource={clusters}
               rowKey="id"
@@ -285,7 +286,7 @@ const Dashboard: React.FC = () => {
               <div>
                 <Text>Pod 状态</Text>
                 <div style={{ marginTop: 8 }}>
-                  <Space>
+                  <Space wrap>
                     <Tag color="success">运行中: {overview?.pod_running || 0}</Tag>
                     <Tag color="warning">等待中: {overview?.pod_pending || 0}</Tag>
                     <Tag color="error">失败: {overview?.pod_failed || 0}</Tag>

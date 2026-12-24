@@ -297,9 +297,9 @@ const WorkloadDeployments: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div className="kp-resource-toolbar">
         <Title level={4}>Deployment</Title>
-        <Space>
+        <Space wrap>
           <Select
             value={selectedCluster || undefined}
             onChange={setSelectedCluster}
@@ -334,7 +334,7 @@ const WorkloadDeployments: React.FC = () => {
       {/* 批量操作栏 */}
       {canBatch && selectedRowKeys.length > 0 && (
         <Card style={{ marginBottom: 16 }}>
-          <Space>
+          <Space wrap>
             <Text strong>已选择 {selectedRowKeys.length} 项</Text>
             <Button disabled={loading} icon={<ReloadOutlined />} onClick={handleBatchRestart}>批量重启</Button>
             <Button disabled={loading} danger icon={<DeleteOutlined />} onClick={handleBatchDelete}>批量删除</Button>
@@ -345,6 +345,7 @@ const WorkloadDeployments: React.FC = () => {
 
       <Card>
         <Table
+          scroll={{ x: 'max-content' }}
           columns={columns}
           dataSource={dataSource}
           pagination={pagination}

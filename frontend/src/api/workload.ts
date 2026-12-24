@@ -470,7 +470,7 @@ export const createHPA = (clusterId: number, data: {
   cpu_utilization?: number
   mem_utilization?: number
 }) => {
-  return post(`/clusters/${clusterId}/workloads/hpas`, data)
+  return post(`/clusters/${clusterId}/workloads/hpas`, data, { params: { ns: data.namespace } })
 }
 
 export const deleteHPA = (clusterId: number, namespace: string, name: string) => {

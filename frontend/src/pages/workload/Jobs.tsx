@@ -1,4 +1,3 @@
-import { useEffect, useState } from 'react'
 import {
   Card, Table, Tag, Button, Space, Typography, Select, Input, message, Popconfirm, Tooltip, Alert, Modal
 } from 'antd'
@@ -8,8 +7,11 @@ import {
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { useNavigate } from 'react-router-dom'
-import { getClusterList, Cluster } from '../../api/cluster'
-import { getNamespaceNames } from '../../api/workload'
+import { useAuthStore } from '../../stores/auth'
+import { useScopedWorkloadList } from './useScopedWorkloadList'
+import { useFeature } from '../apps/Shared'
+import { useBatchSelection, workloadRowKey } from './useBatchSelection'
+import { runJobBatch } from './jobBatch'
 import StatusTag from '../../components/StatusTag'
 import { get, del } from '../../api/request'
 
@@ -23,97 +25,70 @@ interface Job {
   succeeded: number
   age: string
   images: string[]
-  labels?: Record<string, string>
+  uid: string
+  scheduled: boolean
 }
+
+const loadJobs = (id: number, ns?: string) =>
+  get<{ data: Job[] }>(`/clusters/${id}/workloads/jobs`, { params: { ns } })
 
 const JobManagement: React.FC = () => {
   const navigate = useNavigate()
-  const [jobs, setJobs] = useState<Job[]>([])
-  const [loading, setLoading] = useState(false)
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [namespaces, setNamespaces] = useState<string[]>([])
-  const [selectedNamespace, setSelectedNamespace] = useState<string>('')
-  const [searchText, setSearchText] = useState('')
-  const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([])
+  const {
+    rows, loading, tableLocale, refresh, isCurrent, canView, label,
+    clusters, selectedCluster, selectedNamespace, namespaces, setSelectedCluster, setSelectedNamespace,
+  } = useScopedWorkloadList('jobs', loadJobs)
+  const canDelete = useAuthStore(s => s.hasPermission('jobs', 'delete'))
+  const canSchedule = useFeature('scheduler')
+  const canCreateTask = useAuthStore(s => s.hasPermission('scheduler', 'create'))
+  const {
+    searchText, setSearchText, selectedRows, selectedRowKeys, setSelectedRowKeys,
+    dataSource, pagination, isSelectionCurrent,
+  } = useBatchSelection(rows, selectedCluster, selectedNamespace, loading || !canDelete)
 
-  useEffect(() => { fetchClusters() }, [])
-  useEffect(() => { if (selectedCluster) { fetchNamespaces(); fetchData() } }, [selectedCluster, selectedNamespace])
-
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data?.length > 0) setSelectedCluster(res.data[0].id)
-    } catch (e) { console.error(e) }
-  }
-
-  const fetchNamespaces = async () => {
-    try {
-      const res = await getNamespaceNames(selectedCluster)
-      setNamespaces(res.data || [])
-    } catch (e) { console.error(e) }
-  }
-
-  const fetchData = async () => {
-    setLoading(true)
-    try {
-      const params = selectedNamespace ? `?ns=${selectedNamespace}` : ''
-      const res = await get<{ code: number; data: Job[] }>(`/clusters/${selectedCluster}/workloads/jobs${params}`)
-      setJobs(res.data || [])
-    } catch (e) { console.error(e) }
-    finally { setLoading(false) }
-  }
-
-  const handleDelete = async (record: Job) => {
-    try {
-      await del(`/clusters/${selectedCluster}/workloads/jobs/${record.namespace}/${record.name}`)
-      message.success('删除成功')
-      fetchData()
-    } catch (e) { console.error(e) }
-  }
+  const remove = (row: Job) =>
+    del(`/clusters/${selectedCluster}/workloads/jobs/${workloadRowKey(row)}`, { params: { uid: row.uid } })
 
   const handleBatchDelete = () => {
-    if (selectedRowKeys.length === 0) {
-      message.warning('请先选择要删除的 Job')
-      return
-    }
+    if (!canDelete || !isSelectionCurrent()) return
     Modal.confirm({
-      title: '批量删除',
-      content: `确定要删除选中的 ${selectedRowKeys.length} 个 Job 吗？`,
+      title: '批量删除 Job',
+      content: <div>{label}{selectedRowKeys.map(key => <p key={key}>{key}</p>)}</div>,
       okText: '删除',
       okType: 'danger',
       onOk: async () => {
-        let success = 0
-        for (const key of selectedRowKeys) {
-          const [namespace, name] = key.split('/')
-          try {
-            await del(`/clusters/${selectedCluster}/workloads/jobs/${namespace}/${name}`)
-            success++
-          } catch (e) { /* ignore */ }
+        const current = () => isCurrent() && isSelectionCurrent()
+        if (!current()) {
+          message.warning('列表或选择已变化，请重新确认')
+          return
         }
-        message.success(`成功删除 ${success} 个 Job`)
-        setSelectedRowKeys([])
-        fetchData()
+        const { succeeded, failed, skipped } = await runJobBatch(selectedRows, current, remove)
+        if (failed.length || skipped) {
+          Modal.warning({
+            title: `已提交删除 ${succeeded} 项，失败 ${failed.length} 项，未操作 ${skipped} 项`,
+            content: failed.map(key => <p key={key}>{key}</p>),
+          })
+        } else message.success(`已提交删除 ${succeeded} 个 Job`)
+        if (current()) {
+          setSelectedRowKeys([])
+          await refresh()
+        }
       },
     })
   }
 
-  // 判断是否为调度任务创建的 Job
-  const isSchedulerJob = (record: Job) => {
-    return record.labels?.['kubepilot/task-id'] !== undefined
-  }
+  if (!canView) return <Alert type="info" showIcon message="当前角色没有查看 Job 的权限。" />
 
   const columns: ColumnsType<Job> = [
-    { title: '名称', dataIndex: 'name', key: 'name', filteredValue: searchText ? [searchText] : null, onFilter: (v, r) => r.name.includes(v as string) },
+    { title: '名称', dataIndex: 'name', key: 'name' },
     { title: '命名空间', dataIndex: 'namespace', key: 'namespace' },
     {
       title: '来源', key: 'source', width: 120,
       render: (_, record) => (
-        isSchedulerJob(record) ? (
+        record.scheduled ? (
           <Tag color="blue" icon={<ScheduleOutlined />}>调度任务</Tag>
         ) : (
-          <Tag color="default">手动创建</Tag>
+          <Tag color="default">其他</Tag>
         )
       )
     },
@@ -125,7 +100,14 @@ const JobManagement: React.FC = () => {
     {
       title: '操作', key: 'action', width: 100,
       render: (_, record) => (
-        <Popconfirm title="确定删除？" onConfirm={() => handleDelete(record)}>
+        <Popconfirm title="确定删除 Job？" description={`${label} / ${workloadRowKey(record)}`} onConfirm={async () => {
+          if (!canDelete || !isCurrent()) return
+          await remove(record)
+          if (isCurrent()) {
+            message.success('删除请求已提交')
+            await refresh()
+          }
+        }}>
           <Button type="link" danger icon={<DeleteOutlined />} />
         </Popconfirm>
       ),
@@ -134,27 +116,29 @@ const JobManagement: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div className="kp-resource-toolbar">
         <Title level={4}>Job</Title>
-        <Space>
-          <Select value={selectedCluster} onChange={setSelectedCluster} style={{ width: 200 }} options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
-          <Select value={selectedNamespace} onChange={setSelectedNamespace} style={{ width: 150 }} placeholder="所有命名空间" allowClear options={namespaces.map(ns => ({ label: ns, value: ns }))} />
+        <Space wrap>
+          <Select value={selectedCluster || undefined} onChange={setSelectedCluster} style={{ width: 200 }}
+            placeholder="选择集群" options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
+          <Select value={selectedNamespace || undefined} onChange={setSelectedNamespace} style={{ width: 150 }}
+            placeholder="所有命名空间" allowClear options={namespaces.map(ns => ({ label: ns, value: ns }))} />
           <Input placeholder="搜索..." prefix={<SearchOutlined />} value={searchText} onChange={(e) => setSearchText(e.target.value)} style={{ width: 200 }} />
-          <Button icon={<SyncOutlined />} onClick={fetchData}>刷新</Button>
-          <Tooltip title="通过任务调度创建 Job，支持优先级、队列、资源预留">
+          <Button disabled={!selectedCluster || !canView} icon={<SyncOutlined />} onClick={refresh}>刷新</Button>
+          {canSchedule && canCreateTask && <Tooltip title="通过任务调度创建 Job，支持优先级、队列、资源预留">
             <Button type="primary" icon={<RocketOutlined />} onClick={() => navigate('/scheduler/tasks')}>
               任务调度创建
             </Button>
-          </Tooltip>
+          </Tooltip>}
         </Space>
       </div>
 
       {/* 批量操作栏 */}
-      {selectedRowKeys.length > 0 && (
+      {canDelete && selectedRowKeys.length > 0 && (
         <Card style={{ marginBottom: 16 }}>
-          <Space>
+          <Space wrap>
             <Text strong>已选择 {selectedRowKeys.length} 项</Text>
-            <Button danger icon={<DeleteOutlined />} onClick={handleBatchDelete}>批量删除</Button>
+            <Button disabled={loading} danger icon={<DeleteOutlined />} onClick={handleBatchDelete}>批量删除</Button>
             <Button type="link" onClick={() => setSelectedRowKeys([])}>取消选择</Button>
           </Space>
         </Card>
@@ -163,25 +147,25 @@ const JobManagement: React.FC = () => {
       <Card>
         <Alert
           message="Job 管理说明"
-          description="此页面为 K8S Job 资源的只读视图。如需创建新任务，请使用「任务调度」功能，支持优先级调度、队列管理和资源预留。"
+          description={canDelete ? '批量删除仅作用于当前页选中的 Job。删除 Job 可能同时移除其管理的 Pod。' : '本页仅提供 Job 列表查看。'}
           type="info"
           showIcon
           style={{ marginBottom: 16 }}
-          action={
+          action={canSchedule && !canCreateTask && (
             <Button size="small" type="primary" icon={<ScheduleOutlined />} onClick={() => navigate('/scheduler/tasks')}>
               前往任务调度
             </Button>
-          }
+          )}
         />
         <Table
-          columns={columns}
-          dataSource={jobs}
-          rowKey={(r) => `${r.namespace}/${r.name}`}
+          scroll={{ x: 'max-content' }}
+          columns={canDelete ? columns : columns.filter(c => c.key !== 'action')}
+          dataSource={dataSource}
+          pagination={pagination}
+          rowKey={workloadRowKey}
           loading={loading}
-          rowSelection={{
-            selectedRowKeys,
-            onChange: (keys: any[]) => setSelectedRowKeys(keys),
-          }}
+          locale={tableLocale}
+          rowSelection={canDelete ? { selectedRowKeys, onChange: setSelectedRowKeys } : undefined}
         />
       </Card>
     </div>

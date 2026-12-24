@@ -3058,6 +3058,9 @@ func (h *Handler) CreateHPA(c *gin.Context) {
 		response.BadRequest(c, "invalid request: "+err.Error())
 		return
 	}
+	if !authz.EnsureScope(c, "hpas", "create", uint(clusterID), req.Namespace) {
+		return
+	}
 
 	if req.MinReplicas == 0 {
 		req.MinReplicas = 1

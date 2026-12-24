@@ -1,4 +1,4 @@
-import { useRef, useEffect, useState } from 'react'
+import { useRef, useLayoutEffect, useState } from 'react'
 import {
   Alert,
   Card,
@@ -18,7 +18,8 @@ import { PlusOutlined, SyncOutlined, DeleteOutlined, EditOutlined } from '@ant-d
 import type { ColumnsType } from 'antd/es/table'
 import { getPVCs, getPVCUsage, createPVC, updatePVC, deletePVC } from '../../api/storage'
 import type { CreatePVCRequest, PVC, PVCReference, PVCUsage } from '../../api/storage'
-import { useWorkloadScope } from '../../hooks/useWorkloadScope'
+import { useScopedWorkloadList } from '../workload/useScopedWorkloadList'
+import { useAuthStore } from '../../stores/auth'
 import { clusterName } from '../apps/scope'
 
 const { Title } = Typography
@@ -129,18 +130,14 @@ function UsageDetails({ data }: { data: PVCUsage }) {
 }
 
 const PersistentVolumeClaims: React.FC = () => {
-  const [pvcs, setPVCs] = useState<PVC[]>([])
-  const [loading, setLoading] = useState(false)
   const {
-    clusters,
-    selectedCluster,
-    selectedNamespace,
-    namespaces,
-    setSelectedCluster,
-    setSelectedNamespace,
-    label,
-  } = useWorkloadScope()
-  const sequence = useRef(0)
+    clusters, selectedCluster, selectedNamespace, namespaces, setSelectedCluster, setSelectedNamespace, label,
+    rows: pvcs, loading, tableLocale, refresh, canView, scopeKey, isCurrent, canSelectNamespace, acceptsNamespace,
+  } = useScopedWorkloadList('pvcs', getPVCs)
+  const canCreate = useAuthStore(s => s.hasPermission('pvcs', 'create'))
+  const canEdit = useAuthStore(s => s.hasPermission('pvcs', 'edit'))
+  const canDelete = useAuthStore(s => s.hasPermission('pvcs', 'delete'))
+  const confirmation = useRef<{ destroy: () => void }>()
   const usageRequest = useRef<AbortController>()
   const [usage, setUsage] = useState<{ claim: PVC; data?: PVCUsage; error?: string }>()
 
@@ -148,30 +145,18 @@ const PersistentVolumeClaims: React.FC = () => {
   const [editingPVC, setEditingPVC] = useState<PVC | null>(null)
   const [form] = Form.useForm()
 
-  useEffect(() => {
-    sequence.current++
-    setPVCs([])
+  useLayoutEffect(() => {
     setUsage(undefined)
-
-    if (selectedCluster) void fetchPVCs()
-    return () => usageRequest.current?.abort()
-  }, [selectedCluster, selectedNamespace])
-
-  const fetchPVCs = async () => {
-    if (!selectedCluster) return
-    const request = ++sequence.current
-    setLoading(true)
-    try {
-      const res = await getPVCs(selectedCluster, selectedNamespace)
-      if (sequence.current === request) setPVCs(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch PVCs:', error)
-    } finally {
-      if (sequence.current === request) setLoading(false)
+    setModalVisible(false)
+    setEditingPVC(null)
+    return () => {
+      usageRequest.current?.abort()
+      confirmation.current?.destroy()
     }
-  }
+  }, [scopeKey, canCreate, canEdit, canDelete])
 
   const showUsage = async (claim: PVC) => {
+    if (!isCurrent() || !canView) return
     usageRequest.current?.abort()
     const request = new AbortController()
     usageRequest.current = request
@@ -196,9 +181,10 @@ const PersistentVolumeClaims: React.FC = () => {
   }
 
   const handleDelete = (record: PVC) => {
+    if (!canDelete || !isCurrent()) return
     let confirmed = ''
     const expected = record.namespace + '/' + record.name
-    Modal.confirm({
+    confirmation.current = Modal.confirm({
       title: '确认删除数据卷？',
       okType: 'danger',
       okText: '确认删除数据卷',
@@ -222,13 +208,14 @@ const PersistentVolumeClaims: React.FC = () => {
         </>
       ),
       onOk: async () => {
+        if (!isCurrent()) return
         if (confirmed !== expected) {
           message.warning('卷名不匹配，已停止操作')
           return Promise.reject()
         }
         await deletePVC(selectedCluster, record.namespace, record.name, record.uid, confirmed)
         message.info('已提交删除，请等待卷释放并核对回收状态')
-        fetchPVCs()
+        void refresh()
       },
     })
   }
@@ -249,7 +236,7 @@ const PersistentVolumeClaims: React.FC = () => {
     setEditingPVC(null)
     form.resetFields()
     form.setFieldsValue({
-      namespace: selectedNamespace || undefined,
+      namespace: selectedNamespace || (namespaces.length === 1 ? namespaces[0] : undefined),
       access_modes: ['ReadWriteOnce'],
       capacity: '5Gi',
     })
@@ -257,6 +244,11 @@ const PersistentVolumeClaims: React.FC = () => {
   }
 
   const handleSubmit = async (values: CreatePVCRequest) => {
+    if (!isCurrent() || !(editingPVC ? canEdit : canCreate)) return
+    if (!editingPVC && !acceptsNamespace(values.namespace)) {
+      message.warning('请重新选择当前集群的命名空间')
+      return
+    }
     try {
       if (editingPVC) {
         await updatePVC(selectedCluster, editingPVC.namespace, editingPVC.name, {
@@ -269,9 +261,10 @@ const PersistentVolumeClaims: React.FC = () => {
         await createPVC(selectedCluster, values)
         message.success('创建成功')
       }
+      if (!isCurrent()) return
       setModalVisible(false)
       form.resetFields()
-      fetchPVCs()
+      void refresh()
     } catch (error) {
       console.error('Operation failed:', error)
     }
@@ -286,6 +279,8 @@ const PersistentVolumeClaims: React.FC = () => {
     const config = statusMap[status]
     return <Tag color={config?.color}>{config ? `${config.label} · ${status}` : status || '未知'}</Tag>
   }
+
+  if (!canView) return <Alert type="info" showIcon message="当前角色没有查看数据卷的权限。" />
 
   const columns: ColumnsType<PVC> = [
     {
@@ -356,7 +351,7 @@ const PersistentVolumeClaims: React.FC = () => {
           <Button type="link" size="small" onClick={() => showUsage(record)}>
             查看使用关系
           </Button>
-          <Tooltip title="编辑">
+          {canEdit && <Tooltip title="编辑">
             <Button
               type="link"
               size="small"
@@ -364,8 +359,8 @@ const PersistentVolumeClaims: React.FC = () => {
               icon={<EditOutlined />}
               onClick={() => handleEdit(record)}
             />
-          </Tooltip>
-          <Tooltip title="删除">
+          </Tooltip>}
+          {canDelete && <Tooltip title="删除">
             <Button
               type="link"
               size="small"
@@ -374,7 +369,7 @@ const PersistentVolumeClaims: React.FC = () => {
               icon={<DeleteOutlined />}
               onClick={() => handleDelete(record)}
             />
-          </Tooltip>
+          </Tooltip>}
         </Space>
       ),
     },
@@ -382,7 +377,7 @@ const PersistentVolumeClaims: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', marginBottom: 16 }}>
+      <div className="kp-resource-toolbar">
         <Title level={4}>数据卷（PVC）</Title>
         <Space wrap>
           <Select
@@ -400,12 +395,15 @@ const PersistentVolumeClaims: React.FC = () => {
             allowClear
             options={namespaces.map((ns) => ({ label: ns, value: ns }))}
           />
-          <Button icon={<SyncOutlined />} onClick={fetchPVCs}>
+          <Button icon={<SyncOutlined />} disabled={!selectedCluster} onClick={refresh}>
             刷新
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate} disabled={!selectedCluster}>
-            创建
-          </Button>
+          {canCreate && (
+            <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}
+              disabled={!canSelectNamespace}>
+              创建
+            </Button>
+          )}
         </Space>
       </div>
 
@@ -418,6 +416,7 @@ const PersistentVolumeClaims: React.FC = () => {
           dataSource={pvcs}
           rowKey={(r) => `${r.namespace}/${r.name}`}
           loading={loading}
+          locale={tableLocale}
           scroll={{ x: 1100 }}
         />
       </Card>
@@ -458,7 +457,7 @@ const PersistentVolumeClaims: React.FC = () => {
 
       <Modal
         title={editingPVC ? '编辑数据卷（PVC）' : '创建数据卷（PVC）'}
-        open={modalVisible}
+        open={modalVisible && (editingPVC ? canEdit : canCreate)}
         onCancel={() => {
           setModalVisible(false)
           form.resetFields()
@@ -476,7 +475,7 @@ const PersistentVolumeClaims: React.FC = () => {
           >
             <Select
               placeholder="选择命名空间"
-              disabled={!!editingPVC}
+              disabled={!!editingPVC || !!selectedNamespace}
               options={namespaces.map((ns) => ({ label: ns, value: ns }))}
             />
           </Form.Item>

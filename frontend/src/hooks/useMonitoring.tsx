@@ -37,7 +37,7 @@ export function useMonitorQuery<T>(
 const namespaceNames = async (id: number) => (await getNamespaceNames(id)).data || []
 
 export function useMonitorScope(
-  resource: 'metrics' | 'nodes' | 'events' | 'operations' | 'cost',
+  resource: 'metrics' | 'nodes' | 'events' | 'operations' | 'cost' | 'pvs' | 'storageclasses' | 'crds',
   mode: 'cluster' | 'filter' | 'events' = 'cluster',
 ) {
   const account = useAuthStore(s => s.user?.id)
@@ -71,7 +71,7 @@ export function useMonitorScope(
   function header(title: string, actions?: ReactNode) {
     return (
       <>
-        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 12, marginBottom: 16 }}>
+        <div className="kp-resource-toolbar">
           <Typography.Title level={4} style={{ margin: 0 }}>{title}</Typography.Title>
           <Space wrap>
             {!!items.length && (

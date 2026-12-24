@@ -1,0 +1,79 @@
+.kp-deployment-form {
+  container: kp-deployment / inline-size;
+}
+
+.kp-deployment-row,
+.kp-probe-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.kp-deployment-row {
+  margin-block: 8px;
+}
+
+.kp-deployment-row > .ant-form-item {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+
+.kp-deployment-row .ant-input-number,
+.kp-deployment-row .ant-select {
+  width: 100%;
+}
+
+.kp-volume-mount {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
+  gap: 0 12px;
+}
+
+.kp-probe-fields {
+  display: inline-flex;
+  max-width: 100%;
+  vertical-align: top;
+  margin-inline-end: 12px;
+}
+
+.kp-probe-fields > *,
+.kp-volume-mount > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+@container kp-deployment (max-width: 680px) {
+  .kp-deployment-form .ant-row > .ant-col-8 {
+    flex: 0 0 100%;
+    max-width: 100%;
+  }
+  .kp-deployment-form .ant-row > .ant-col-6 {
+    flex: 0 0 50%;
+    max-width: 50%;
+  }
+  .kp-volume-mount {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container kp-deployment (max-width: 500px) {
+  .kp-deployment-form .ant-row > .ant-col-12 {
+    flex: 0 0 100%;
+    max-width: 100%;
+  }
+  .kp-deployment-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 32px;
+    margin-bottom: 16px;
+  }
+  .kp-deployment-row > .ant-form-item {
+    grid-column: 1;
+  }
+  .kp-deployment-row > .ant-btn {
+    grid-area: 1 / 2;
+  }
+  .kp-volume-mount {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

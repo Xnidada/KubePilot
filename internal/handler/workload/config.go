@@ -2,6 +2,7 @@ package workload
 
 import (
 	"context"
+	"sort"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -319,6 +320,11 @@ func (h *Handler) GetSecret(c *gin.Context) {
 	}
 	namespace := c.Param("ns")
 	name := c.Param("name")
+	reveal := c.Query("reveal") == "true"
+	c.Header("Cache-Control", "no-store")
+	if reveal && !authz.EnsureScope(c, "secrets", "view_data", uint(clusterID), namespace) {
+		return
+	}
 
 	client, err := k8s.Manager.GetClient(uint(clusterID))
 	if err != nil {
@@ -333,17 +339,30 @@ func (h *Handler) GetSecret(c *gin.Context) {
 		return
 	}
 
-	// 返回时将data转为string（base64编码）
-	result := map[string]interface{}{
-		"name":      secret.Name,
-		"namespace": secret.Namespace,
-		"type":      string(secret.Type),
-		"data":      secret.Data,
-		"labels":    secret.Labels,
-		"age":       timeSince(secret.CreationTimestamp.Time),
+	result := secretMetadata(secret)
+	if reveal {
+		result["revealed"] = true
+		result["data"] = secret.Data
 	}
-
 	response.Success(c, result)
+}
+
+func secretMetadata(secret *corev1.Secret) gin.H {
+	keys := make([]string, 0, len(secret.Data))
+	for key := range secret.Data {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return gin.H{
+		"name":       secret.Name,
+		"namespace":  secret.Namespace,
+		"type":       secret.Type,
+		"keys":       keys,
+		"data_count": len(keys),
+		"labels":     secret.Labels,
+		"age":        timeSince(secret.CreationTimestamp.Time),
+		"revealed":   false,
+	}
 }
 
 // CreateSecret 创建Secret
@@ -358,11 +377,15 @@ func (h *Handler) CreateSecret(c *gin.Context) {
 		Namespace string            `json:"namespace" binding:"required"`
 		Name      string            `json:"name" binding:"required"`
 		Type      string            `json:"type"`
-		Data      map[string]string `json:"data"` // base64 encoded
+		Data      map[string]string `json:"data"`
 		Labels    map[string]string `json:"labels"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, "invalid request: "+err.Error())
+		response.BadRequest(c, "请核对 Secret 表单格式")
+		return
+	}
+
+	if !authz.EnsureScope(c, "secrets", "create", uint(clusterID), req.Namespace) {
 		return
 	}
 
@@ -399,7 +422,7 @@ func (h *Handler) CreateSecret(c *gin.Context) {
 		return
 	}
 
-	response.Created(c, result)
+	response.Created(c, secretMetadata(result))
 }
 
 // UpdateSecret 更新Secret
@@ -417,7 +440,7 @@ func (h *Handler) UpdateSecret(c *gin.Context) {
 		Labels map[string]string `json:"labels"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, "invalid request: "+err.Error())
+		response.BadRequest(c, "请核对 Secret 表单格式")
 		return
 	}
 
@@ -609,10 +632,10 @@ func (h *Handler) CreateIngress(c *gin.Context) {
 	}
 
 	var req struct {
-		Namespace string            `json:"namespace" binding:"required"`
-		Name      string            `json:"name" binding:"required"`
-		ClassName string            `json:"class_name"`
-		Host      string            `json:"host" binding:"required"`
+		Namespace string `json:"namespace" binding:"required"`
+		Name      string `json:"name" binding:"required"`
+		ClassName string `json:"class_name"`
+		Host      string `json:"host" binding:"required"`
 		Paths     []struct {
 			Path     string `json:"path"`
 			PathType string `json:"path_type"`
@@ -625,6 +648,13 @@ func (h *Handler) CreateIngress(c *gin.Context) {
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request: "+err.Error())
+		return
+	}
+	if !authz.EnsureScope(c, "ingresses", "create", uint(clusterID), req.Namespace) {
+		return
+	}
+	if len(req.Paths) == 0 {
+		response.BadRequest(c, "请至少配置一条 Ingress 路径")
 		return
 	}
 
@@ -663,7 +693,6 @@ func (h *Handler) CreateIngress(c *gin.Context) {
 			Annotations: req.Annotations,
 		},
 		Spec: networkingv1.IngressSpec{
-			IngressClassName: &req.ClassName,
 			Rules: []networkingv1.IngressRule{
 				{
 					Host: req.Host,
@@ -677,6 +706,9 @@ func (h *Handler) CreateIngress(c *gin.Context) {
 		},
 	}
 
+	if req.ClassName != "" {
+		ingress.Spec.IngressClassName = &req.ClassName
+	}
 	if req.TLSSecretName != "" {
 		ingress.Spec.TLS = []networkingv1.IngressTLS{
 			{

@@ -77,7 +77,7 @@ export function podIssue(p: Pick<PodInfo, 'name' | 'status' | 'reason'>): Findin
   }
 }
 
-export function findings(app: Details): Finding[] {
+export function findings(app: Details, canCreateService = true): Finding[] {
   const items: Finding[] = []
   const add = (
     title: string,
@@ -121,7 +121,7 @@ export function findings(app: Details): Finding[] {
     add(
       '没有匹配的访问入口',
       '尚无网络服务指向此应用。',
-      '如需访问，请添加服务。后台任务可以忽略此项。',
+      canCreateService ? '如需访问，请添加服务。后台任务可以忽略此项。' : '如需访问，请联系有权限的人员添加服务。后台任务可以忽略此项。',
       'network',
     )
   for (const s of app.services || []) {
@@ -161,6 +161,13 @@ export function related(app: Details) {
       ...(app.policies || []).filter((v) => v.managed).map((v) => `hpas/${v.name}/${v.uid}`),
     ]),
   )
+}
+
+export function canUninstall(app: Details, can: (resource: string, action?: string) => boolean) {
+  if (!can('deployments', 'delete')) return false
+  if (!app.managed) return true
+  if (!app.services || !app.domains || !app.policies) return false
+  return related(app).every(item => can(item.split('/')[0], 'delete'))
 }
 export function contextPrompt(t: Target, name: string, question: string) {
   return `当前集群 ID ${t.cluster}，命名空间 ${t.ns || '待选择'}${name ? '，应用 Deployment/' + name : ''}。${question} 请先只读核实证据，用简明中文回答，涉及变更时先列出影响和回退范围，等我确认。`

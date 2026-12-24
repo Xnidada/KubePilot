@@ -78,7 +78,7 @@ export const createSecret = (clusterId: number, data: {
   data: Record<string, string>
   labels?: Record<string, string>
 }) => {
-  return post(`/clusters/${clusterId}/workloads/secrets`, data)
+  return post(`/clusters/${clusterId}/workloads/secrets`, data, { params: { ns: data.namespace } })
 }
 
 export const updateSecret = (clusterId: number, namespace: string, name: string, data: {
@@ -123,7 +123,7 @@ export const createIngress = (clusterId: number, data: {
   annotations?: Record<string, string>
   labels?: Record<string, string>
 }) => {
-  return post(`/clusters/${clusterId}/workloads/ingresses`, data)
+  return post(`/clusters/${clusterId}/workloads/ingresses`, data, { params: { ns: data.namespace } })
 }
 
 export const updateIngress = (clusterId: number, namespace: string, name: string, data: any) => {

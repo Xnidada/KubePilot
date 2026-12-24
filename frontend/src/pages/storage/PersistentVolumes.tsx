@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { Card, Table, Tag, Button, Space, Typography, Select, Tooltip, Modal, Form, Input, message } from 'antd'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Card, Table, Tag, Button, Space, Select, Tooltip, Modal, Form, Input, message } from 'antd'
 import {
   PlusOutlined,
   SyncOutlined,
@@ -8,62 +8,50 @@ import {
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { getPVs, createPV, updatePV, deletePV, PV } from '../../api/storage'
-import { getClusterList, Cluster } from '../../api/cluster'
+import { useMonitorQuery, useMonitorScope } from '../../hooks/useMonitoring'
+import { useAuthStore } from '../../stores/auth'
 
-const { Title } = Typography
+const load = async (id: number) => (await getPVs(id)).data || []
 
 const PersistentVolumes: React.FC = () => {
-  const [pvs, setPVs] = useState<PV[]>([])
-  const [loading, setLoading] = useState(false)
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
+  const scope = useMonitorScope('pvs')
+  const selectedCluster = scope.id
+  const canCreate = useAuthStore(s => s.hasPermission('pvs', 'create'))
+  const canEdit = useAuthStore(s => s.hasPermission('pvs', 'edit'))
+  const canDelete = useAuthStore(s => s.hasPermission('pvs', 'delete'))
+  const { data: pvs, loading, refresh, notice } = useMonitorQuery(selectedCluster, load, '无法读取 PV 列表')
+  const target = useMemo(() => ({ selectedCluster, canCreate, canEdit, canDelete }), [selectedCluster, canCreate, canEdit, canDelete])
+  const current = useRef<typeof target>()
+  const confirmation = useRef<{ destroy: () => void }>()
   const [modalVisible, setModalVisible] = useState(false)
   const [editingPV, setEditingPV] = useState<PV | null>(null)
   const [form] = Form.useForm()
 
-  useEffect(() => {
-    fetchClusters()
-  }, [])
-
-  useEffect(() => {
-    if (selectedCluster) {
-      fetchPVs()
+  useLayoutEffect(() => {
+    current.current = target
+    setModalVisible(false)
+    setEditingPV(null)
+    return () => {
+      current.current = undefined
+      confirmation.current?.destroy()
     }
-  }, [selectedCluster])
-
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data && res.data.length > 0) {
-        setSelectedCluster(res.data[0].id)
-      }
-    } catch (error) {
-      console.error('Failed to fetch clusters:', error)
-    }
-  }
-
-  const fetchPVs = async () => {
-    setLoading(true)
-    try {
-      const res = await getPVs(selectedCluster)
-      setPVs(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch PVs:', error)
-    } finally {
-      setLoading(false)
-    }
-  }
+  }, [target])
 
   const handleDelete = (record: PV) => {
-    Modal.confirm({
-      title: '确认删除',
-      content: `确定要删除 PV "${record.name}" 吗？`,
+    if (!canDelete || !selectedCluster) return
+    confirmation.current = Modal.confirm({
+      title: '确认删除 PV？',
+      content: `${scope.cluster?.display_name || scope.cluster?.name} / ${record.name}。请先核对绑定关系、回收策略和备份。`,
+      okType: 'danger',
+      okText: '确认删除',
+      cancelText: '取消',
       onOk: async () => {
+        if (current.current !== target) return
         try {
           await deletePV(selectedCluster, record.name)
+          if (current.current !== target) return
           message.success('删除成功')
-          fetchPVs()
+          refresh()
         } catch (error) {
           console.error('Delete failed:', error)
         }
@@ -90,6 +78,7 @@ const PersistentVolumes: React.FC = () => {
   }
 
   const handleSubmit = async (values: any) => {
+    if (!selectedCluster || current.current !== target || !(editingPV ? canEdit : canCreate)) return
     try {
       if (editingPV) {
         await updatePV(selectedCluster, editingPV.name, {
@@ -110,9 +99,10 @@ const PersistentVolumes: React.FC = () => {
         })
         message.success('创建成功')
       }
+      if (current.current !== target) return
       setModalVisible(false)
       form.resetFields()
-      fetchPVs()
+      refresh()
     } catch (error) {
       console.error('Operation failed:', error)
     }
@@ -176,48 +166,38 @@ const PersistentVolumes: React.FC = () => {
     {
       title: '操作',
       key: 'action',
+      hidden: !canEdit && !canDelete,
       width: 120,
       render: (_, record) => (
         <Space size="small">
-          <Tooltip title="编辑">
+          {canEdit && <Tooltip title="编辑">
             <Button type="link" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
-          </Tooltip>
-          <Tooltip title="删除">
+          </Tooltip>}
+          {canDelete && <Tooltip title="删除">
             <Button type="link" danger icon={<DeleteOutlined />} onClick={() => handleDelete(record)} />
-          </Tooltip>
+          </Tooltip>}
         </Space>
       ),
     },
   ]
 
+  const header = scope.header('PersistentVolume (PV)', (
+    <>
+      <Button icon={<SyncOutlined />} onClick={refresh} loading={loading}>刷新</Button>
+      {canCreate && <Button type="primary" icon={<PlusOutlined />} disabled={!pvs} onClick={handleCreate}>创建</Button>}
+    </>
+  ))
+  if (!pvs) return <>{header}{notice}</>
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-        <Title level={4}>PersistentVolume (PV)</Title>
-        <Space>
-          <Select
-            value={selectedCluster}
-            onChange={setSelectedCluster}
-            style={{ width: 200 }}
-            placeholder="选择集群"
-            options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
-          />
-          <Button icon={<SyncOutlined />} onClick={fetchPVs}>
-            刷新
-          </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>
-            创建
-          </Button>
-        </Space>
-      </div>
-
+      {header}
       <Card>
-        <Table columns={columns} dataSource={pvs} rowKey="name" loading={loading} />
+        <Table scroll={{ x: 'max-content' }} columns={columns} dataSource={pvs} rowKey="name" loading={loading} />
       </Card>
 
       <Modal
         title={editingPV ? '编辑 PersistentVolume' : '创建 PersistentVolume'}
-        open={modalVisible}
+        open={modalVisible && (editingPV ? canEdit : canCreate)}
         onCancel={() => {
           setModalVisible(false)
           form.resetFields()
@@ -260,7 +240,7 @@ const PersistentVolumes: React.FC = () => {
             <Input placeholder="请输入 StorageClass 名称" />
           </Form.Item>
           {!editingPV && (
-            <Form.Item name="host_path" label="HostPath">
+            <Form.Item name="host_path" label="HostPath" rules={[{ required: true, pattern: /^\//, message: '请输入节点上的绝对路径' }]}>
               <Input placeholder="例如: /data/pv" />
             </Form.Item>
           )}

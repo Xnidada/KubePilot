@@ -13,7 +13,7 @@ import {
 } from '../../api/apps'
 import { scaleDeployment } from '../../api/workload'
 import { Environment, paramsFor, errorText, type Scope } from './scope'
-import { related } from './logic'
+import { canUninstall, related } from './logic'
 import {
   ClaimNotice,
   Ask,
@@ -210,9 +210,11 @@ export function ChangeDialog({
             <Form.Item label="目标镜像（含版本）" name="image" rules={required}>
               <Input />
             </Form.Item>
-            <Form.Item label="追加镜像仓库凭据（可选）" name="pullSecret">
-              <Select allowClear options={choices(data?.registries || [])} />
-            </Form.Item>
+            {data?.grants.view_secrets && (
+              <Form.Item label="追加镜像仓库凭据（可选）" name="pullSecret">
+                <Select allowClear options={choices(data.registries)} />
+              </Form.Item>
+            )}
             <Alert
               type="warning"
               message="更新前请确认数据库迁移、镜像版本和持久卷兼容性。版本回退不会撤销应用写入的数据。"
@@ -380,7 +382,7 @@ export function QuickActions({
         label="分析变更风险"
         question="请检查依赖、容量、存储和当前版本，评估近期更新的风险。"
       />
-      {can('deployments', 'delete') && (
+      {canUninstall(app, can) && (
         <Button danger onClick={() => action('uninstall')}>
           卸载
         </Button>

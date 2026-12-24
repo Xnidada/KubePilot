@@ -91,7 +91,8 @@ func RequiredLevel(action string) string {
 	switch action {
 	case "view":
 		return "read"
-	case "create", "edit", "delete", "execute", "exec":
+	// A read-only namespace grant covers metadata, never Secret values.
+	case "create", "edit", "delete", "execute", "exec", "view_data":
 		return "write"
 	case "admin", "*":
 		return "admin"

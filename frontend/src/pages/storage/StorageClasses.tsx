@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { Card, Table, Tag, Button, Space, Typography, Select, Tooltip, Modal, Form, Input, message } from 'antd'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Card, Table, Tag, Button, Space, Select, Tooltip, Modal, Form, Input, message } from 'antd'
 import {
   PlusOutlined,
   SyncOutlined,
@@ -14,62 +14,50 @@ import {
   deleteStorageClass,
   StorageClass,
 } from '../../api/storage'
-import { getClusterList, Cluster } from '../../api/cluster'
+import { useMonitorQuery, useMonitorScope } from '../../hooks/useMonitoring'
+import { useAuthStore } from '../../stores/auth'
 
-const { Title } = Typography
+const load = async (id: number) => (await listStorageClasses(id)).data || []
 
 const StorageClasses: React.FC = () => {
-  const [storageClasses, setStorageClasses] = useState<StorageClass[]>([])
-  const [loading, setLoading] = useState(false)
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
+  const scope = useMonitorScope('storageclasses')
+  const selectedCluster = scope.id
+  const canCreate = useAuthStore(s => s.hasPermission('storageclasses', 'create'))
+  const canEdit = useAuthStore(s => s.hasPermission('storageclasses', 'edit'))
+  const canDelete = useAuthStore(s => s.hasPermission('storageclasses', 'delete'))
+  const { data: storageClasses, loading, refresh, notice } = useMonitorQuery(selectedCluster, load, '无法读取 StorageClass 列表')
+  const target = useMemo(() => ({ selectedCluster, canCreate, canEdit, canDelete }), [selectedCluster, canCreate, canEdit, canDelete])
+  const current = useRef<typeof target>()
+  const confirmation = useRef<{ destroy: () => void }>()
   const [modalVisible, setModalVisible] = useState(false)
   const [editingSC, setEditingSC] = useState<StorageClass | null>(null)
   const [form] = Form.useForm()
 
-  useEffect(() => {
-    fetchClusters()
-  }, [])
-
-  useEffect(() => {
-    if (selectedCluster) {
-      fetchStorageClasses()
+  useLayoutEffect(() => {
+    current.current = target
+    setModalVisible(false)
+    setEditingSC(null)
+    return () => {
+      current.current = undefined
+      confirmation.current?.destroy()
     }
-  }, [selectedCluster])
-
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data && res.data.length > 0) {
-        setSelectedCluster(res.data[0].id)
-      }
-    } catch (error) {
-      console.error('Failed to fetch clusters:', error)
-    }
-  }
-
-  const fetchStorageClasses = async () => {
-    setLoading(true)
-    try {
-      const res = await listStorageClasses(selectedCluster)
-      setStorageClasses(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch StorageClasses:', error)
-    } finally {
-      setLoading(false)
-    }
-  }
+  }, [target])
 
   const handleDelete = (record: StorageClass) => {
-    Modal.confirm({
-      title: '确认删除',
-      content: `确定要删除 StorageClass "${record.name}" 吗？`,
+    if (!canDelete || !selectedCluster) return
+    confirmation.current = Modal.confirm({
+      title: '确认删除 StorageClass？',
+      content: `${scope.cluster?.display_name || scope.cluster?.name} / ${record.name}`,
+      okType: 'danger',
+      okText: '确认删除',
+      cancelText: '取消',
       onOk: async () => {
+        if (current.current !== target) return
         try {
           await deleteStorageClass(selectedCluster, record.name)
+          if (current.current !== target) return
           message.success('删除成功')
-          fetchStorageClasses()
+          refresh()
         } catch (error) {
           console.error('Delete failed:', error)
         }
@@ -96,6 +84,7 @@ const StorageClasses: React.FC = () => {
   }
 
   const handleSubmit = async (values: any) => {
+    if (!selectedCluster || current.current !== target || !(editingSC ? canEdit : canCreate)) return
     try {
       if (editingSC) {
         await updateStorageClass(selectedCluster, editingSC.name, {
@@ -113,9 +102,10 @@ const StorageClasses: React.FC = () => {
         })
         message.success('创建成功')
       }
+      if (current.current !== target) return
       setModalVisible(false)
       form.resetFields()
-      fetchStorageClasses()
+      refresh()
     } catch (error) {
       console.error('Operation failed:', error)
     }
@@ -153,48 +143,38 @@ const StorageClasses: React.FC = () => {
     {
       title: '操作',
       key: 'action',
+      hidden: !canEdit && !canDelete,
       width: 120,
       render: (_, record) => (
         <Space size="small">
-          <Tooltip title="编辑">
+          {canEdit && <Tooltip title="编辑">
             <Button type="link" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
-          </Tooltip>
-          <Tooltip title="删除">
+          </Tooltip>}
+          {canDelete && <Tooltip title="删除">
             <Button type="link" danger icon={<DeleteOutlined />} onClick={() => handleDelete(record)} />
-          </Tooltip>
+          </Tooltip>}
         </Space>
       ),
     },
   ]
 
+  const header = scope.header('StorageClass', (
+    <>
+      <Button icon={<SyncOutlined />} onClick={refresh} loading={loading}>刷新</Button>
+      {canCreate && <Button type="primary" icon={<PlusOutlined />} disabled={!storageClasses} onClick={handleCreate}>创建</Button>}
+    </>
+  ))
+  if (!storageClasses) return <>{header}{notice}</>
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-        <Title level={4}>StorageClass</Title>
-        <Space>
-          <Select
-            value={selectedCluster}
-            onChange={setSelectedCluster}
-            style={{ width: 200 }}
-            placeholder="选择集群"
-            options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
-          />
-          <Button icon={<SyncOutlined />} onClick={fetchStorageClasses}>
-            刷新
-          </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>
-            创建
-          </Button>
-        </Space>
-      </div>
-
+      {header}
       <Card>
-        <Table columns={columns} dataSource={storageClasses} rowKey="name" loading={loading} />
+        <Table scroll={{ x: 'max-content' }} columns={columns} dataSource={storageClasses} rowKey="name" loading={loading} />
       </Card>
 
       <Modal
         title={editingSC ? '编辑 StorageClass' : '创建 StorageClass'}
-        open={modalVisible}
+        open={modalVisible && (editingSC ? canEdit : canCreate)}
         onCancel={() => {
           setModalVisible(false)
           form.resetFields()

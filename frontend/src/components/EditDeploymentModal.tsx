@@ -8,7 +8,6 @@ import {
   Input,
   Select,
   Button,
-  Space,
   Tabs,
   InputNumber,
   Switch,
@@ -373,7 +372,7 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
                     {(portFields, { add: addPort, remove: removePort }) => (
                       <>
                         {portFields.map(({ key: portKey, name: portName, ...portRest }) => (
-                          <Space key={portKey} style={{ display: 'flex', marginBottom: 8 }} align="baseline">
+                          <div key={portKey} className="kp-deployment-row">
                             <Form.Item {...portRest} name={[portName, 'name']} style={{ marginBottom: 0 }}>
                               <Input placeholder="端口名称" />
                             </Form.Item>
@@ -381,13 +380,13 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
                               <InputNumber placeholder="端口号" min={1} max={65535} />
                             </Form.Item>
                             <Form.Item {...portRest} name={[portName, 'protocol']} initialValue="TCP" style={{ marginBottom: 0 }}>
-                              <Select style={{ width: 80 }}>
+                              <Select>
                                 <Select.Option value="TCP">TCP</Select.Option>
                                 <Select.Option value="UDP">UDP</Select.Option>
                               </Select>
                             </Form.Item>
-                            <MinusCircleOutlined onClick={() => removePort(portName)} />
-                          </Space>
+                            <Button type="text" danger aria-label="移除容器端口" icon={<MinusCircleOutlined />} onClick={() => removePort(portName)} />
+                          </div>
                         ))}
                         <Button type="dashed" onClick={() => addPort()} block icon={<PlusOutlined />}>
                           添加端口
@@ -401,15 +400,15 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
                     {(envFields, { add: addEnv, remove: removeEnv }) => (
                       <>
                         {envFields.map(({ key: envKey, name: envName, ...envRest }) => (
-                          <Space key={envKey} style={{ display: 'flex', marginBottom: 8 }} align="baseline">
+                          <div key={envKey} className="kp-deployment-row">
                             <Form.Item {...envRest} name={[envName, 'name']} rules={[{ required: true }]} style={{ marginBottom: 0 }}>
                               <Input placeholder="变量名" />
                             </Form.Item>
                             <Form.Item {...envRest} name={[envName, 'value']} style={{ marginBottom: 0 }}>
                               <Input placeholder="变量值" />
                             </Form.Item>
-                            <MinusCircleOutlined onClick={() => removeEnv(envName)} />
-                          </Space>
+                            <Button type="text" danger aria-label="移除环境变量" icon={<MinusCircleOutlined />} onClick={() => removeEnv(envName)} />
+                          </div>
                         ))}
                         <Button type="dashed" onClick={() => addEnv()} block icon={<PlusOutlined />}>
                           添加环境变量
@@ -547,7 +546,7 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
                       <>
                         <Text strong>端口映射</Text>
                         {fields.map(({ key, name, ...restField }) => (
-                          <Space key={key} style={{ display: 'flex', marginTop: 8 }} align="baseline">
+                          <div key={key} className="kp-deployment-row">
                             <Form.Item {...restField} name={[name, 'name']} style={{ marginBottom: 0 }}>
                               <Input placeholder="名称" />
                             </Form.Item>
@@ -573,13 +572,13 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
                               }}
                             </Form.Item>
                             <Form.Item {...restField} name={[name, 'protocol']} initialValue="TCP" style={{ marginBottom: 0 }}>
-                              <Select style={{ width: 80 }}>
+                              <Select>
                                 <Select.Option value="TCP">TCP</Select.Option>
                                 <Select.Option value="UDP">UDP</Select.Option>
                               </Select>
                             </Form.Item>
-                            <MinusCircleOutlined onClick={() => remove(name)} />
-                          </Space>
+                            <Button type="text" danger aria-label="移除端口映射" icon={<MinusCircleOutlined />} onClick={() => remove(name)} />
+                          </div>
                         ))}
                         <Button type="dashed" onClick={() => add()} block icon={<PlusOutlined />} style={{ marginTop: 8 }}>
                           添加端口映射
@@ -608,12 +607,12 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
             {(fields, { add, remove }) => (
               <>
                 {fields.map(({ key, name, ...restField }) => (
-                  <Space key={key} style={{ display: 'flex', marginBottom: 8 }} align="baseline">
+                  <div key={key} className="kp-deployment-row">
                     <Form.Item {...restField} name={[name, 'key']} style={{ marginBottom: 0 }}>
                       <Input placeholder="Key" />
                     </Form.Item>
                     <Form.Item {...restField} name={[name, 'operator']} initialValue="Equal" style={{ marginBottom: 0 }}>
-                      <Select style={{ width: 100 }}>
+                      <Select>
                         <Select.Option value="Equal">Equal</Select.Option>
                         <Select.Option value="Exists">Exists</Select.Option>
                       </Select>
@@ -622,14 +621,14 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
                       <Input placeholder="Value" />
                     </Form.Item>
                     <Form.Item {...restField} name={[name, 'effect']} style={{ marginBottom: 0 }}>
-                      <Select style={{ width: 150 }} placeholder="Effect">
+                      <Select placeholder="Effect">
                         <Select.Option value="NoSchedule">NoSchedule</Select.Option>
                         <Select.Option value="PreferNoSchedule">PreferNoSchedule</Select.Option>
                         <Select.Option value="NoExecute">NoExecute</Select.Option>
                       </Select>
                     </Form.Item>
-                    <MinusCircleOutlined onClick={() => remove(name)} />
-                  </Space>
+                    <Button type="text" danger aria-label="移除容忍规则" icon={<MinusCircleOutlined />} onClick={() => remove(name)} />
+                  </div>
                 ))}
                 <Button type="dashed" onClick={() => add()} block icon={<PlusOutlined />}>
                   添加容忍规则
@@ -706,7 +705,7 @@ const EditDeploymentModal: React.FC<EditDeploymentModalProps> = ({
           <Spin size="large" />
         </div>
       ) : (
-        <Form form={form} layout="vertical" onValuesChange={changes=>Object.keys(changes).forEach(k=>dirty.current.add(k))} onFinish={handleSubmit}>
+        <Form form={form} className="kp-deployment-form" layout="vertical" onValuesChange={changes=>Object.keys(changes).forEach(k=>dirty.current.add(k))} onFinish={handleSubmit}>
           <Tabs items={items.map(item => ({...item, forceRender: true}))} />
         </Form>
       )}

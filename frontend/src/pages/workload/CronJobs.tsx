@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import {
-  Card, Table, Tag, Button, Space, Typography, Select, Input, message, Popconfirm,
+  Alert, Card, Table, Tag, Button, Space, Typography, Select, Input, message, Popconfirm,
   Modal, Form, InputNumber, Divider, Row, Col, Switch, Radio, Tooltip
 } from 'antd'
 import {
@@ -8,14 +8,19 @@ import {
   PauseCircleOutlined, PlayCircleOutlined
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { getClusterList, Cluster } from '../../api/cluster'
-import { getNamespaceNames } from '../../api/workload'
+import { useAuthStore } from '../../stores/auth'
+import { useScopedWorkloadList } from './useScopedWorkloadList'
+import { useBatchSelection, workloadRowKey } from './useBatchSelection'
+import { runJobBatch } from './jobBatch'
+import { formResources } from './workloadForms'
 import { get, post, put, del } from '../../api/request'
 
 const { Title, Text } = Typography
 const { TextArea } = Input
 
 interface CronJob {
+  uid: string
+  generation: number
   name: string
   namespace: string
   schedule: string
@@ -30,7 +35,7 @@ interface CronJob {
 
 // 根据表单值生成 cron 表达式
 const buildCronExpression = (values: any): string => {
-  const { scheduleType, minute, hour, dayOfMonth, month, dayOfWeek,
+  const { scheduleType, dayOfMonth,
     everyNMinutes, everyNHours, specificDays, specificTime } = values
 
   switch (scheduleType) {
@@ -45,9 +50,9 @@ const buildCronExpression = (values: any): string => {
     case 'monthly':
       return `${specificTime?.minute || 0} ${specificTime?.hour || 0} ${dayOfMonth || 1} * *`
     case 'custom':
-      return `${minute || '*'} ${hour || '*'} ${dayOfMonth || '*'} ${month || '*'} ${dayOfWeek || '*'}`
+      return (values.customSchedule ?? values.schedule ?? '').trim()
     default:
-      return '0 * * * *'
+      return ''
   }
 }
 
@@ -150,233 +155,168 @@ const parseQuotedArgs = (input: string): string[] => {
   return result
 }
 
-// 将命令数组转为字符串
-const commandToString = (cmd?: string[]): string => {
-  if (!cmd || cmd.length === 0) return ''
-  return cmd.join(' ')
-}
-
-// 将参数数组转为字符串
-const argsToString = (args?: string[]): string => {
-  if (!args || args.length === 0) return ''
-  // 如果有包含空格的参数，用引号包裹
-  return args.map(a => a.includes(' ') ? `"${a}"` : a).join(' ')
-}
+const loadCronJobs = (id: number, ns?: string) =>
+  get<{ data: CronJob[] }>(`/clusters/${id}/workloads/cronjobs`, { params: { ns } })
 
 const CronJobManagement: React.FC = () => {
-  const [cronJobs, setCronJobs] = useState<CronJob[]>([])
-  const [loading, setLoading] = useState(false)
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [namespaces, setNamespaces] = useState<string[]>([])
-  const [selectedNamespace, setSelectedNamespace] = useState<string>('')
-  const [searchText, setSearchText] = useState('')
+  const {
+    rows, loading, tableLocale, refresh, isCurrent, canView, scopeKey, canSelectNamespace, acceptsNamespace, label,
+    clusters, selectedCluster, selectedNamespace, namespaces, setSelectedCluster, setSelectedNamespace,
+  } = useScopedWorkloadList('cronjobs', loadCronJobs)
+  const canCreate = useAuthStore(s => s.hasPermission('cronjobs', 'create'))
+  const canEdit = useAuthStore(s => s.hasPermission('cronjobs', 'edit'))
+  const canDelete = useAuthStore(s => s.hasPermission('cronjobs', 'delete'))
+  const canReadYAML = useAuthStore(s => s.hasPermission('deployments', 'view'))
+  const canBatch = canDelete || canEdit
+  const {
+    searchText, setSearchText, selectedRowKeys, setSelectedRowKeys, dataSource, pagination, isSelectionCurrent,
+  } = useBatchSelection(rows, selectedCluster, selectedNamespace, loading || !canBatch)
+  const selected = rows.filter(row => selectedRowKeys.includes(workloadRowKey(row)))
   const [createModalVisible, setCreateModalVisible] = useState(false)
-  const [editModalVisible, setEditModalVisible] = useState(false)
-  const [yamlModalVisible, setYamlModalVisible] = useState(false)
   const [editingJob, setEditingJob] = useState<CronJob | null>(null)
-  const [yamlContent, setYamlContent] = useState('')
-  const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([])
+  const [yaml, setYaml] = useState<{ target: string; content: string }>()
+  const [saving, setSaving] = useState(false)
+  const yamlRequest = useRef(0)
   const [form] = Form.useForm()
   const [editForm] = Form.useForm()
   const scheduleType = Form.useWatch('scheduleType', form)
   const editScheduleType = Form.useWatch('scheduleType', editForm)
+  const base = `/clusters/${selectedCluster}/workloads/cronjobs`
 
-  useEffect(() => { fetchClusters() }, [])
-  useEffect(() => { if (selectedCluster) { fetchNamespaces(); fetchData() } }, [selectedCluster, selectedNamespace])
-
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data?.length > 0) setSelectedCluster(res.data[0].id)
-    } catch (e) { console.error(e) }
-  }
-
-  const fetchNamespaces = async () => {
-    try {
-      const res = await getNamespaceNames(selectedCluster)
-      setNamespaces(res.data || [])
-    } catch (e) { console.error(e) }
-  }
-
-  const fetchData = async () => {
-    setLoading(true)
-    try {
-      const params = selectedNamespace ? `?ns=${selectedNamespace}` : ''
-      const res = await get<{ code: number; data: CronJob[] }>(`/clusters/${selectedCluster}/workloads/cronjobs${params}`)
-      setCronJobs(res.data || [])
-    } catch (e) { console.error(e) }
-    finally { setLoading(false) }
-  }
+  useLayoutEffect(() => {
+    yamlRequest.current++
+    setCreateModalVisible(false)
+    setEditingJob(null)
+    setYaml(undefined)
+    setSaving(false)
+  }, [scopeKey])
 
   const handleCreate = async (values: any) => {
+    if (!canCreate || saving || !acceptsNamespace(values.namespace)) return
     const schedule = buildCronExpression(values)
+    if (!schedule) {
+      message.warning('请填写调度规则')
+      return
+    }
     const { command, args } = parseCommandArgs(values.command || '', values.args || '')
-
+    setSaving(true)
     try {
-      await post(`/clusters/${selectedCluster}/workloads/cronjobs`, {
-        namespace: values.namespace,
-        name: values.name,
-        schedule: schedule,
-        image: values.image,
-        command: command.length > 0 ? command : undefined,
-        args: args.length > 0 ? args : undefined,
-        suspend: values.suspend || false,
-      })
+      await post(base, {
+        namespace: values.namespace, name: values.name, schedule, image: values.image,
+        command, args, suspend: !!values.suspend, resources: formResources(values),
+        successful_history: values.successfulHistory, failed_history: values.failedHistory,
+      }, { params: { ns: values.namespace } })
+      if (!isCurrent()) return
       message.success('CronJob 创建成功')
       setCreateModalVisible(false)
       form.resetFields()
-      fetchData()
-    } catch (e) { message.error('创建失败') }
+      await refresh()
+    } catch {
+      // Preserve the draft when submission fails.
+    } finally {
+      if (isCurrent()) setSaving(false)
+    }
   }
 
-  const handleEdit = async (record: CronJob) => {
-    setEditingJob(record)
+  const handleEdit = (record: CronJob) => {
+    if (!canEdit || !isCurrent()) return
+    yamlRequest.current++
+    editForm.resetFields()
     editForm.setFieldsValue({
-      namespace: record.namespace,
-      name: record.name,
-      schedule: record.schedule,
-      image: record.images?.[0] || '',
-      command: commandToString(record.command),
-      args: argsToString(record.args),
-      suspend: record.suspend,
-      scheduleType: 'custom',
-      customSchedule: record.schedule,
+      namespace: record.namespace, name: record.name, image: record.images?.[0] || '',
+      command: record.command?.length ? JSON.stringify(record.command) : '',
+      args: record.args?.length ? JSON.stringify(record.args) : '',
+      suspend: record.suspend, scheduleType: 'custom', customSchedule: record.schedule,
     })
-    setEditModalVisible(true)
+    setEditingJob(record)
   }
+
+  const update = (job: CronJob, patch: object) =>
+    put(`${base}/${workloadRowKey(job)}`, { uid: job.uid, generation: job.generation, ...patch })
+  const remove = (job: CronJob) =>
+    del(`${base}/${workloadRowKey(job)}`, { params: { uid: job.uid } })
 
   const handleUpdate = async (values: any) => {
-    if (!editingJob) return
+    if (!canEdit || !editingJob || !isCurrent() || saving) return
     const schedule = buildCronExpression(values)
-    const { command, args } = parseCommandArgs(values.command || '', values.args || '')
-
-    try {
-      await put(`/clusters/${selectedCluster}/workloads/cronjobs/${editingJob.namespace}/${editingJob.name}`, {
-        schedule: schedule,
-        image: values.image,
-        command: command.length > 0 ? command : undefined,
-        args: args.length > 0 ? args : undefined,
-        suspend: values.suspend || false,
-      })
-      message.success('CronJob 更新成功')
-      setEditModalVisible(false)
-      editForm.resetFields()
-      fetchData()
-    } catch (e) { message.error('更新失败') }
-  }
-
-  const handleEditYAML = async (record: CronJob) => {
-    setEditingJob(record)
-    try {
-      const res = await get<{ code: number; data: { yaml: string } }>(
-        `/clusters/${selectedCluster}/workloads/yaml/cronjobs/${record.namespace}/${record.name}`
-      )
-      if (res.data?.yaml) {
-        setYamlContent(res.data.yaml)
-        setYamlModalVisible(true)
-      }
-    } catch (e) { message.error('获取 YAML 失败') }
-  }
-
-  const handleApplyYAML = async () => {
-    try {
-      await post('/aiops/kubectl', {
-        cluster_id: selectedCluster,
-        command: 'apply',
-        yaml: yamlContent,
-      })
-      message.success('YAML 应用成功')
-      setYamlModalVisible(false)
-      fetchData()
-    } catch (e) { message.error('应用失败') }
-  }
-
-  // 暂停/继续 CronJob
-  const handleToggleSuspend = async (record: CronJob) => {
-    try {
-      await put(`/clusters/${selectedCluster}/workloads/cronjobs/${record.namespace}/${record.name}`, {
-        suspend: !record.suspend,
-      })
-      message.success(record.suspend ? '已恢复调度' : '已暂停调度')
-      fetchData()
-    } catch (e) { message.error('操作失败') }
-  }
-
-  // 批量删除
-  const handleBatchDelete = () => {
-    if (selectedRowKeys.length === 0) {
-      message.warning('请先选择要删除的 CronJob')
+    if (!schedule) {
+      message.warning('请填写调度规则')
       return
     }
+    const { command, args } = parseCommandArgs(values.command || '', values.args || '')
+    setSaving(true)
+    try {
+      await update(editingJob, { schedule, image: values.image, command, args, suspend: !!values.suspend })
+      if (!isCurrent()) return
+      message.success('CronJob 更新成功')
+      setEditingJob(null)
+      await refresh()
+    } catch {
+      // Preserve the draft after a conflict.
+    } finally {
+      if (isCurrent()) setSaving(false)
+    }
+  }
+
+  const handleViewYAML = async (record: CronJob) => {
+    if (!canReadYAML || !canView || !isCurrent()) return
+    const request = ++yamlRequest.current
+    const target = workloadRowKey(record)
+    try {
+      const { data } = await get<{ data: { yaml: string } }>(
+        `/clusters/${selectedCluster}/workloads/yaml/cronjobs/${target}`
+      )
+      if (isCurrent() && request === yamlRequest.current) setYaml({ target, content: data.yaml })
+    } catch {
+      if (isCurrent() && request === yamlRequest.current) message.error('获取 YAML 失败')
+    }
+  }
+
+  const handleToggleSuspend = async (record: CronJob) => {
+    if (!canEdit || !isCurrent()) return
+    try {
+      await update(record, { suspend: !record.suspend })
+      if (!isCurrent()) return
+      message.success(record.suspend ? '已恢复调度' : '已暂停调度')
+      await refresh()
+    } catch { message.error('操作失败') }
+  }
+
+  const handleBatch = (action: '删除' | '暂停' | '恢复') => {
+    if (!(action === '删除' ? canDelete : canEdit) || !isSelectionCurrent()) return
+    const targets = selected.filter(row => action === '删除' || row.suspend === (action === '恢复'))
+    if (!targets.length) return
     Modal.confirm({
-      title: '批量删除',
-      content: `确定要删除选中的 ${selectedRowKeys.length} 个 CronJob 吗？`,
-      okText: '删除',
-      okType: 'danger',
+      title: `批量${action} CronJob`,
+      content: <div>{label}{targets.map(row => <p key={workloadRowKey(row)}>{workloadRowKey(row)}</p>)}</div>,
+      okText: action,
+      okType: action === '删除' ? 'danger' : 'primary',
       onOk: async () => {
-        let success = 0
-        for (const key of selectedRowKeys) {
-          const [namespace, name] = key.split('/')
-          try {
-            await del(`/clusters/${selectedCluster}/workloads/cronjobs/${namespace}/${name}`)
-            success++
-          } catch (e) { /* ignore */ }
+        const current = () => isCurrent() && isSelectionCurrent()
+        if (!current()) {
+          message.warning('列表或选择已变化，请重新确认')
+          return
         }
-        message.success(`成功删除 ${success} 个 CronJob`)
-        setSelectedRowKeys([])
-        fetchData()
+        const { succeeded, failed, skipped } = await runJobBatch(targets, current,
+          row => action === '删除' ? remove(row) : update(row, { suspend: action === '暂停' }))
+        if (failed.length || skipped) {
+          Modal.warning({
+            title: `已提交${action} ${succeeded} 项，失败 ${failed.length} 项，未操作 ${skipped} 项`,
+            content: failed.map(key => <p key={key}>{key}</p>),
+          })
+        } else message.success(`已提交${action} ${succeeded} 个 CronJob`)
+        if (current()) {
+          setSelectedRowKeys([])
+          await refresh()
+        }
       },
     })
   }
 
-  // 批量暂停
-  const handleBatchSuspend = async () => {
-    if (selectedRowKeys.length === 0) {
-      message.warning('请先选择要暂停的 CronJob')
-      return
-    }
-    let success = 0
-    for (const key of selectedRowKeys) {
-      const [namespace, name] = key.split('/')
-      const job = cronJobs.find(j => j.namespace === namespace && j.name === name)
-      if (job && !job.suspend) {
-        try {
-          await put(`/clusters/${selectedCluster}/workloads/cronjobs/${namespace}/${name}`, { suspend: true })
-          success++
-        } catch (e) { /* ignore */ }
-      }
-    }
-    message.success(`成功暂停 ${success} 个 CronJob`)
-    setSelectedRowKeys([])
-    fetchData()
-  }
-
-  // 批量恢复
-  const handleBatchResume = async () => {
-    if (selectedRowKeys.length === 0) {
-      message.warning('请先选择要恢复的 CronJob')
-      return
-    }
-    let success = 0
-    for (const key of selectedRowKeys) {
-      const [namespace, name] = key.split('/')
-      const job = cronJobs.find(j => j.namespace === namespace && j.name === name)
-      if (job && job.suspend) {
-        try {
-          await put(`/clusters/${selectedCluster}/workloads/cronjobs/${namespace}/${name}`, { suspend: false })
-          success++
-        } catch (e) { /* ignore */ }
-      }
-    }
-    message.success(`成功恢复 ${success} 个 CronJob`)
-    setSelectedRowKeys([])
-    fetchData()
-  }
+  if (!canView) return <Alert type="info" showIcon message="当前角色没有查看 CronJob 的权限。" />
 
   const columns: ColumnsType<CronJob> = [
-    { title: '名称', dataIndex: 'name', key: 'name', filteredValue: searchText ? [searchText] : null, onFilter: (v, r) => r.name.includes(v as string) },
+    { title: '名称', dataIndex: 'name', key: 'name' },
     { title: '命名空间', dataIndex: 'namespace', key: 'namespace' },
     {
       title: '调度规则', dataIndex: 'schedule', key: 'schedule',
@@ -397,32 +337,34 @@ const CronJobManagement: React.FC = () => {
       title: '操作', key: 'action', width: 200,
       render: (_, record) => (
         <Space size="small">
-          <Tooltip title={record.suspend ? '恢复调度' : '暂停调度'}>
+          {canEdit && <Tooltip title={record.suspend ? '恢复调度' : '暂停调度'}>
             <Button
               type="link"
               icon={record.suspend ? <PlayCircleOutlined /> : <PauseCircleOutlined />}
               onClick={() => handleToggleSuspend(record)}
             />
-          </Tooltip>
-          <Tooltip title="图形编辑">
+          </Tooltip>}
+          {canEdit && <Tooltip title="图形编辑">
             <Button type="link" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
-          </Tooltip>
-          <Tooltip title="YAML 编辑">
-            <Button type="link" icon={<CodeOutlined />} onClick={() => handleEditYAML(record)} />
-          </Tooltip>
-          <Popconfirm title="确定删除？" onConfirm={() => handleDelete(record)}>
+          </Tooltip>}
+          {canReadYAML && <Tooltip title="查看 YAML">
+            <Button type="link" icon={<CodeOutlined />} onClick={() => handleViewYAML(record)} />
+          </Tooltip>}
+          {canDelete && <Popconfirm title="确定删除 CronJob？" description={`${label} / ${workloadRowKey(record)}`} onConfirm={() => handleDelete(record)}>
             <Button type="link" danger icon={<DeleteOutlined />} />
-          </Popconfirm>
+          </Popconfirm>}
         </Space>
       ),
     },
   ]
 
   const handleDelete = async (record: CronJob) => {
+    if (!canDelete || !isCurrent()) return
     try {
-      await del(`/clusters/${selectedCluster}/workloads/cronjobs/${record.namespace}/${record.name}`)
-      message.success('删除成功')
-      fetchData()
+      await remove(record)
+      if (!isCurrent()) return
+      message.success('删除请求已提交')
+      await refresh()
     } catch (e) { console.error(e) }
   }
 
@@ -506,7 +448,7 @@ const CronJobManagement: React.FC = () => {
         )}
 
         {type === 'custom' && (
-          <Form.Item name={prefix ? 'customSchedule' : 'schedule'} label="Cron 表达式" rules={[{ required: true }]}>
+          <Form.Item name={prefix ? 'customSchedule' : 'schedule'} label="Cron 表达式" rules={[{ required: true, whitespace: true, message: '请输入 Cron 表达式' }]}>
             <Input placeholder="0 2 * * *" addonAfter={<Text type="secondary">分 时 日 月 周</Text>} />
           </Form.Item>
         )}
@@ -558,25 +500,30 @@ const CronJobManagement: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div className="kp-resource-toolbar">
         <Title level={4}>CronJob</Title>
-        <Space>
-          <Select value={selectedCluster} onChange={setSelectedCluster} style={{ width: 200 }} options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
-          <Select value={selectedNamespace} onChange={setSelectedNamespace} style={{ width: 150 }} placeholder="所有命名空间" allowClear options={namespaces.map(ns => ({ label: ns, value: ns }))} />
+        <Space wrap>
+          <Select value={selectedCluster || undefined} onChange={setSelectedCluster} style={{ width: 200 }}
+            placeholder="选择集群" options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
+          <Select value={selectedNamespace || undefined} onChange={setSelectedNamespace} style={{ width: 150 }}
+            placeholder="所有命名空间" allowClear options={namespaces.map(ns => ({ label: ns, value: ns }))} />
           <Input placeholder="搜索..." prefix={<SearchOutlined />} value={searchText} onChange={(e) => setSearchText(e.target.value)} style={{ width: 200 }} />
-          <Button icon={<SyncOutlined />} onClick={fetchData}>刷新</Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); form.setFieldsValue({ scheduleType: 'daily', specificTime: { hour: 0, minute: 0 } }); setCreateModalVisible(true) }}>创建</Button>
+          <Button disabled={!selectedCluster || !canView} icon={<SyncOutlined />} onClick={refresh}>刷新</Button>
+          {canCreate && <Button type="primary" icon={<PlusOutlined />} disabled={!canSelectNamespace}
+            onClick={() => { yamlRequest.current++; setCreateModalVisible(true) }}>创建</Button>}
         </Space>
       </div>
 
       {/* 批量操作栏 */}
-      {selectedRowKeys.length > 0 && (
+      {canBatch && selectedRowKeys.length > 0 && (
         <Card style={{ marginBottom: 16 }}>
-          <Space>
+          <Space wrap>
             <Text strong>已选择 {selectedRowKeys.length} 项</Text>
-            <Button icon={<PauseCircleOutlined />} onClick={handleBatchSuspend}>批量暂停</Button>
-            <Button icon={<PlayCircleOutlined />} onClick={handleBatchResume}>批量恢复</Button>
-            <Button danger icon={<DeleteOutlined />} onClick={handleBatchDelete}>批量删除</Button>
+            {canEdit && <Button icon={<PauseCircleOutlined />} disabled={loading || !selected.some(row => !row.suspend)}
+              onClick={() => handleBatch('暂停')}>批量暂停</Button>}
+            {canEdit && <Button icon={<PlayCircleOutlined />} disabled={loading || !selected.some(row => row.suspend)}
+              onClick={() => handleBatch('恢复')}>批量恢复</Button>}
+            {canDelete && <Button danger disabled={loading} icon={<DeleteOutlined />} onClick={() => handleBatch('删除')}>批量删除</Button>}
             <Button type="link" onClick={() => setSelectedRowKeys([])}>取消选择</Button>
           </Space>
         </Card>
@@ -584,24 +531,24 @@ const CronJobManagement: React.FC = () => {
 
       <Card>
         <Table
-          columns={columns}
-          dataSource={cronJobs}
-          rowKey={(r) => `${r.namespace}/${r.name}`}
+          scroll={{ x: 'max-content' }}
+          columns={canBatch || canReadYAML ? columns : columns.filter(c => c.key !== 'action')}
+          dataSource={dataSource}
+          pagination={pagination}
+          rowKey={workloadRowKey}
           loading={loading}
-          rowSelection={{
-            selectedRowKeys,
-            onChange: (keys: any[]) => setSelectedRowKeys(keys),
-          }}
+          locale={tableLocale}
+          rowSelection={canBatch ? { selectedRowKeys, onChange: setSelectedRowKeys } : undefined}
         />
       </Card>
 
       {/* 创建 Modal */}
-      <Modal title="创建 CronJob" open={createModalVisible} onCancel={() => { setCreateModalVisible(false); form.resetFields() }} onOk={() => form.submit()} width={700}>
-        <Form form={form} layout="vertical" onFinish={handleCreate}>
+      <Modal title="创建 CronJob" open={canCreate && createModalVisible} confirmLoading={saving} onCancel={() => { setCreateModalVisible(false); form.resetFields() }} onOk={() => form.submit()} width={700}>
+        <Form key={scopeKey} form={form} clearOnDestroy layout="vertical" initialValues={{ namespace: selectedNamespace || undefined }} onFinish={handleCreate}>
           <Row gutter={16}>
             <Col span={12}>
               <Form.Item name="namespace" label="命名空间" rules={[{ required: true }]}>
-                <Select options={namespaces.map(ns => ({ label: ns, value: ns }))} />
+                <Select disabled={!!selectedNamespace} options={namespaces.map(ns => ({ label: ns, value: ns }))} />
               </Form.Item>
             </Col>
             <Col span={12}>
@@ -638,7 +585,7 @@ const CronJobManagement: React.FC = () => {
       </Modal>
 
       {/* 编辑 Modal (图形化) */}
-      <Modal title="编辑 CronJob" open={editModalVisible} onCancel={() => { setEditModalVisible(false); editForm.resetFields() }} onOk={() => editForm.submit()} width={700}>
+      <Modal title="编辑 CronJob" open={canEdit && !!editingJob} confirmLoading={saving} forceRender onCancel={() => { setEditingJob(null); editForm.resetFields() }} onOk={() => editForm.submit()} width={700}>
         <Form form={editForm} layout="vertical" onFinish={handleUpdate}>
           <Row gutter={16}>
             <Col span={12}>
@@ -665,20 +612,9 @@ const CronJobManagement: React.FC = () => {
         </Form>
       </Modal>
 
-      {/* YAML 编辑 Modal */}
-      <Modal
-        title="YAML 编辑"
-        open={yamlModalVisible}
-        onCancel={() => setYamlModalVisible(false)}
-        onOk={handleApplyYAML}
-        width={800}
-      >
-        <TextArea
-          value={yamlContent}
-          onChange={(e) => setYamlContent(e.target.value)}
-          rows={20}
-          style={{ fontFamily: 'monospace', fontSize: 12 }}
-        />
+      <Modal title={`CronJob YAML · ${yaml?.target ?? ''}`} open={!!yaml && canReadYAML && canView}
+        onCancel={() => setYaml(undefined)} footer={null} width={800}>
+        <TextArea value={yaml?.content} readOnly rows={20} style={{ fontFamily: 'monospace', fontSize: 12 }} />
       </Modal>
     </div>
   )

@@ -327,7 +327,7 @@ export default function ApplicationCenter() {
     releases: ['发布记录', '按应用查看历史镜像、变更内容和版本回退范围。'],
   }[mode]
   return (
-    <div className="kp-apps">
+    <div className={mode === 'new' ? 'kp-apps kp-deploy' : 'kp-apps'}>
       {!detail && (
         <div className="kp-title">
           <div>

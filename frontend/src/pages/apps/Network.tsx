@@ -308,7 +308,11 @@ export function NetworkPanel(props: PanelProps) {
         <Alert type="info" showIcon message={reachHint(app, true)} />
         {!app.services?.length && (
           <p>
-            {app.services ? '没有匹配的服务，检查访问入口或创建新的服务。' : '无法核实入口，请检查读取权限。'}
+            {!app.services
+              ? '无法核实入口，请检查读取权限。'
+              : can('services', 'create')
+                ? '没有匹配的服务，检查访问入口或创建新的服务。'
+                : '没有匹配的服务。如需访问，请联系有权限的人员添加服务。'}
           </p>
         )}
         {app.services?.map((s) => (

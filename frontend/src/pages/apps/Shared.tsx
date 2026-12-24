@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useNavigate, useOutletContext } from 'react-router-dom'
-import { Alert, Button, Form, Input, InputNumber, Modal, Select, Space, Tag, Switch, message } from 'antd'
+import { Alert, Button, Form, Input, InputNumber, Modal, Select, Tag, Switch, message } from 'antd'
 import { DeleteOutlined, PlusOutlined, RobotOutlined } from '@ant-design/icons'
 import { options, saveCredential, type Target, type Options, type CatalogItem } from '../../api/apps'
 import { useAuthStore } from '../../stores/auth'
@@ -71,10 +71,11 @@ export function CapacityFields() {
   const memory = Form.useWatch(['resources', 'memory'], form)
   return (
     <>
-      <div className="kp-toolbar">
+      <div className="kp-presets">
         {capacityPresets.map((p) => (
           <Button
             key={p.cpu}
+            aria-pressed={cpu === p.cpu && memory === p.memory}
             type={cpu === p.cpu && memory === p.memory ? 'primary' : 'default'}
             onClick={() => form.setFieldsValue({ resources: { cpu: p.cpu, memory: p.memory } })}
           >
@@ -83,7 +84,7 @@ export function CapacityFields() {
         ))}
       </div>
       <div className="kp-form-grid">
-        <Form.Item name={['resources', 'cpu']} label="每个实例 CPU 上限（1000 毫核 = 1 核）" rules={required}>
+        <Form.Item name={['resources', 'cpu']} label="每个实例 CPU 上限" rules={required}>
           <InputNumber min={10} max={256000} precision={0} addonAfter="毫核" />
         </Form.Item>
         <Form.Item name={['resources', 'memory']} label="每个实例内存上限" rules={required}>
@@ -91,19 +92,33 @@ export function CapacityFields() {
         </Form.Item>
       </div>
       <span className="kp-muted">
-        每个实例预留 {Math.max(10, Math.floor((cpu || 0) / 4))} 毫核与{' '}
+        1000 毫核 = 1 核。每个实例预留 {Math.max(10, Math.floor((cpu || 0) / 4))} 毫核与{' '}
         {Math.max(32, Math.floor((memory || 0) / 2))} MiB。超过内存上限可能导致实例重启。
       </span>
     </>
   )
 }
-export function ScaleFields() {
+export function ScaleFields({ checkInitial = false }: { checkInitial?: boolean }) {
   return (
     <div className="kp-form-grid">
       <Form.Item name={['scale', 'min']} label="最少实例" rules={required}>
         <InputNumber min={1} max={99} precision={0} />
       </Form.Item>
-      <Form.Item name={['scale', 'max']} label="最多实例" rules={required}>
+      <Form.Item
+        name={['scale', 'max']}
+        label="最多实例"
+        dependencies={checkInitial ? [['scale', 'min'], 'replicas'] : [['scale', 'min']]}
+        rules={[...required, ({ getFieldValue }) => ({
+          validator: async (_, max) => {
+            const min = getFieldValue(['scale', 'min'])
+            const initial = getFieldValue('replicas')
+            if (min == null || max == null) return
+            if (max <= min) throw new Error('最多实例数须大于最少实例数')
+            if (checkInitial && initial != null && (initial < min || initial > max))
+              throw new Error('初始实例数应在最少与最多实例数之间')
+          },
+        })]}
+      >
         <InputNumber min={2} max={100} precision={0} />
       </Form.Item>
       <Form.Item name={['scale', 'cpu']} label="目标 CPU（相对预留量）" rules={required}>
@@ -129,7 +144,7 @@ export function Variables({ template, edit = false }: { template?: CatalogItem; 
                   name={[name, 'name']}
                   rules={[
                     ...required,
-                    { pattern: /^[A-Za-z_][\w.-]*$/, message: '使用字母、数字、短横线、下划线或点' },
+                    { pattern: /^[A-Za-z_][\w.-]*$/, message: '以字母或下划线开头，后续可含数字、短横线和点' },
                   ]}
                 >
                   <Input readOnly={!!preset} placeholder="例如 APP_MODE" />
@@ -141,18 +156,22 @@ export function Variables({ template, edit = false }: { template?: CatalogItem; 
                     <Input placeholder="变量值" />
                   )}
                 </Form.Item>
-                <Form.Item name={[name, 'secret']} label="敏感" valuePropName="checked">
-                  <Switch disabled={!!preset?.secret} />
+                <Form.Item className="kp-env-actions" label="敏感" htmlFor={`env_${name}_secret`}>
+                  <div className="kp-control-row">
+                    <Form.Item noStyle name={[name, 'secret']} valuePropName="checked">
+                      <Switch aria-label={`变量 ${name + 1} 敏感`} disabled={!!preset?.secret} />
+                    </Form.Item>
+                    {!preset && (
+                      <Button
+                        aria-label="移除变量"
+                        danger
+                        type="text"
+                        icon={<DeleteOutlined />}
+                        onClick={() => remove(name)}
+                      />
+                    )}
+                  </div>
                 </Form.Item>
-                {!preset && (
-                  <Button
-                    aria-label="移除变量"
-                    danger
-                    type="text"
-                    icon={<DeleteOutlined />}
-                    onClick={() => remove(name)}
-                  />
-                )}
               </div>
             )
           })}
@@ -264,28 +283,37 @@ export function DomainFields({ t, data, reload }: { t: Target; data: Options; re
           message="当前没有可选的域名入口控制器。请管理员检查 IngressClass 及读取权限，或改用节点地址。"
         />
       )}
-      <div className="kp-form-grid">
+      <div className="kp-form-grid kp-domain-grid">
         <Form.Item label="网站域名" name="domain" rules={required}>
           <Input placeholder="shop.example.com" />
         </Form.Item>
         <Form.Item label="域名入口控制器" name="ingressClass" rules={required}>
           <Select placeholder="选择已安装的入口" options={choices(data.ingresses)} />
         </Form.Item>
-        <Form.Item label="HTTPS 证书" name="tls">
-          <Select allowClear placeholder="不选则使用 HTTP" options={choices(data.certs)} />
+        <Form.Item label="HTTPS 证书" htmlFor="tls">
+          <div className="kp-field-action">
+            <Form.Item name="tls" noStyle>
+              <Select
+                allowClear
+                disabled={!data.grants.view_secrets}
+                placeholder={data.grants.view_secrets ? '不选则使用 HTTP' : '缺少查看证书权限'}
+                options={choices(data.certs)}
+              />
+            </Form.Item>
+            {data.grants.view_secrets && data.grants.secrets && (
+              <Credential
+                kind="tls"
+                t={t}
+                after={(name) => {
+                  reload()
+                  form.setFieldValue('tls', name)
+                }}
+              />
+            )}
+          </div>
         </Form.Item>
       </div>
-      <Space wrap>
-        <Credential
-          kind="tls"
-          t={t}
-          after={(name) => {
-            reload()
-            form.setFieldValue('tls', name)
-          }}
-        />
-        <span className="kp-muted">绑定后请到域名提供商设置 DNS 指向入口地址。</span>
-      </Space>
+      <p className="kp-muted">绑定后请到域名提供商设置 DNS 指向入口地址。</p>
     </>
   )
 }

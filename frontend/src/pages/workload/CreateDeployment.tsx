@@ -348,7 +348,7 @@ const CreateDeployment: React.FC = () => {
                     {(portFields, { add: addPort, remove: removePort }) => (
                       <>
                         {portFields.map(({ key: portKey, name: portName, ...portRest }) => (
-                          <Space key={portKey} style={{ display: 'flex', marginBottom: 8 }} align="baseline">
+                          <div key={portKey} className="kp-deployment-row">
                             <Form.Item
                               {...portRest}
                               name={[portName, 'name']}
@@ -370,13 +370,13 @@ const CreateDeployment: React.FC = () => {
                               initialValue="TCP"
                               style={{ marginBottom: 0 }}
                             >
-                              <Select style={{ width: 80 }}>
+                              <Select>
                                 <Select.Option value="TCP">TCP</Select.Option>
                                 <Select.Option value="UDP">UDP</Select.Option>
                               </Select>
                             </Form.Item>
-                            <MinusCircleOutlined onClick={() => removePort(portName)} />
-                          </Space>
+                            <Button type="text" danger aria-label="移除容器端口" icon={<MinusCircleOutlined />} onClick={() => removePort(portName)} />
+                          </div>
                         ))}
                         <Button type="dashed" onClick={() => addPort()} block icon={<PlusOutlined />}>
                           添加端口
@@ -390,7 +390,7 @@ const CreateDeployment: React.FC = () => {
                     {(envFields, { add: addEnv, remove: removeEnv }) => (
                       <>
                         {envFields.map(({ key: envKey, name: envName, ...envRest }) => (
-                          <Space key={envKey} style={{ display: 'flex', marginBottom: 8 }} align="baseline">
+                          <div key={envKey} className="kp-deployment-row">
                             <Form.Item
                               {...envRest}
                               name={[envName, 'name']}
@@ -406,8 +406,8 @@ const CreateDeployment: React.FC = () => {
                             >
                               <Input placeholder="变量值" />
                             </Form.Item>
-                            <MinusCircleOutlined onClick={() => removeEnv(envName)} />
-                          </Space>
+                            <Button type="text" danger aria-label="移除环境变量" icon={<MinusCircleOutlined />} onClick={() => removeEnv(envName)} />
+                          </div>
                         ))}
                         <Button type="dashed" onClick={() => addEnv()} block icon={<PlusOutlined />}>
                           添加环境变量
@@ -608,7 +608,7 @@ const CreateDeployment: React.FC = () => {
                       <>
                         <Text strong>端口映射</Text>
                         {fields.map(({ key, name, ...restField }) => (
-                          <Space key={key} style={{ display: 'flex', marginTop: 8 }} align="baseline">
+                          <div key={key} className="kp-deployment-row">
                             <Form.Item
                               {...restField}
                               name={[name, 'name']}
@@ -638,13 +638,13 @@ const CreateDeployment: React.FC = () => {
                               initialValue="TCP"
                               style={{ marginBottom: 0 }}
                             >
-                              <Select style={{ width: 80 }}>
+                              <Select>
                                 <Select.Option value="TCP">TCP</Select.Option>
                                 <Select.Option value="UDP">UDP</Select.Option>
                               </Select>
                             </Form.Item>
-                            <MinusCircleOutlined onClick={() => remove(name)} />
-                          </Space>
+                            <Button type="text" danger aria-label="移除端口映射" icon={<MinusCircleOutlined />} onClick={() => remove(name)} />
+                          </div>
                         ))}
                         <Button type="dashed" onClick={() => add()} block icon={<PlusOutlined />} style={{ marginTop: 8 }}>
                           添加端口映射
@@ -673,7 +673,7 @@ const CreateDeployment: React.FC = () => {
             {(fields, { add, remove }) => (
               <>
                 {fields.map(({ key, name, ...restField }) => (
-                  <Space key={key} style={{ display: 'flex', marginBottom: 8 }} align="baseline">
+                  <div key={key} className="kp-deployment-row">
                     <Form.Item
                       {...restField}
                       name={[name, 'key']}
@@ -687,7 +687,7 @@ const CreateDeployment: React.FC = () => {
                       initialValue="Equal"
                       style={{ marginBottom: 0 }}
                     >
-                      <Select style={{ width: 100 }}>
+                      <Select>
                         <Select.Option value="Equal">Equal</Select.Option>
                         <Select.Option value="Exists">Exists</Select.Option>
                       </Select>
@@ -704,14 +704,14 @@ const CreateDeployment: React.FC = () => {
                       name={[name, 'effect']}
                       style={{ marginBottom: 0 }}
                     >
-                      <Select style={{ width: 150 }} placeholder="Effect">
+                      <Select placeholder="Effect">
                         <Select.Option value="NoSchedule">NoSchedule</Select.Option>
                         <Select.Option value="PreferNoSchedule">PreferNoSchedule</Select.Option>
                         <Select.Option value="NoExecute">NoExecute</Select.Option>
                       </Select>
                     </Form.Item>
-                    <MinusCircleOutlined onClick={() => remove(name)} />
-                  </Space>
+                    <Button type="text" danger aria-label="移除容忍规则" icon={<MinusCircleOutlined />} onClick={() => remove(name)} />
+                  </div>
                 ))}
                 <Button type="dashed" onClick={() => add()} block icon={<PlusOutlined />}>
                   添加容忍规则
@@ -778,8 +778,8 @@ const CreateDeployment: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-        <Space>
+      <div className="kp-resource-toolbar">
+        <Space wrap>
           <Button icon={<ArrowLeftOutlined />} onClick={navigateBack}>
             返回
           </Button>
@@ -800,6 +800,7 @@ const CreateDeployment: React.FC = () => {
 
       <Card>
         <Form
+          className="kp-deployment-form"
           form={form}
           layout="vertical"
           onFinish={handleSubmit}

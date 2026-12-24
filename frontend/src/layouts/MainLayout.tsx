@@ -1,6 +1,6 @@
 import { Suspense, useEffect, useMemo, useState, useCallback } from 'react'
 import { Outlet, useNavigate, useLocation } from 'react-router-dom'
-import { Layout, Menu, Avatar, Dropdown, Space, Button, theme, Tooltip, Badge, Segmented } from 'antd'
+import { Layout, Menu, Avatar, Drawer, Dropdown, Space, Button, theme, Tooltip, Badge, Segmented } from 'antd'
 import {
   DashboardOutlined,
   AppstoreOutlined,
@@ -400,7 +400,20 @@ const menuPermissionMap: Record<string, { resource: string; action: string }> = 
 }
 
 const MainLayout: React.FC = () => {
-  const [collapsed, setCollapsed] = useState(() => window.innerWidth < 760)
+  const [collapsed, setCollapsed] = useState(false)
+  const [compact, setCompact] = useState(() => window.innerWidth <= 760)
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  useEffect(() => {
+    if (!window.matchMedia) return
+    const media = window.matchMedia('(max-width: 760px)')
+    const resize = () => {
+      setCompact(media.matches)
+      setDrawerOpen(false)
+    }
+    resize()
+    media.addEventListener('change', resize)
+    return () => media.removeEventListener('change', resize)
+  }, [])
   const expert = useExpert()
   const toggle = useMode(s => s.toggle)
   const [enabledModules, setEnabledModules] = useState<Set<string> | null>(null)
@@ -479,6 +492,7 @@ const MainLayout: React.FC = () => {
   }, [expert, hasPermission, user, enabledModules, unhealthyCount, warnedCount])
 
   const handleMenuClick: MenuProps['onClick'] = ({ key }) => {
+    setDrawerOpen(false)
     if (key.startsWith('/apps') || key === '/appstore') {
       const params = new URLSearchParams(location.search)
       const saved = new URLSearchParams(sessionStorage.getItem('kp-target-' + user?.id) || '')
@@ -531,51 +545,49 @@ const MainLayout: React.FC = () => {
     }
   }, [expert, location.pathname, selectedKey])
 
+  const popup = !compact && collapsed
+  const navigation = (
+    <Menu
+      key={`${expert ? 'expert' : 'simple'}-${popup ? 'popup' : 'inline'}`}
+      theme="dark"
+      mode="inline"
+      selectedKeys={selectedKeys}
+      openKeys={popup ? undefined : visibleOpenKeys}
+      onOpenChange={popup ? undefined : setOpenKeys}
+      items={visibleMenuItems}
+      onClick={handleMenuClick}
+    />
+  )
   return (
     <Layout className="kp-layout" style={{ minHeight: '100vh' }}>
-      <Sider
-        trigger={null}
-        collapsible
-        collapsed={collapsed}
-        style={{
-          overflow: 'auto',
-          height: '100vh',
-          position: 'fixed',
-          left: 0,
-          top: 0,
-          bottom: 0,
-          background: '#001529',
-        }}
-      >
-        <div
-          style={{
-            height: 64,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            color: 'white',
-            fontSize: collapsed ? 16 : 20,
-            fontWeight: 'bold',
-            borderBottom: '1px solid rgba(255,255,255,0.1)',
-          }}
+      {compact ? (
+        <Drawer
+          title="KubePilot"
+          placement="left"
+          width={248}
+          open={drawerOpen}
+          onClose={() => setDrawerOpen(false)}
+          styles={{ body: { padding: 0, background: '#001529' } }}
         >
-          {collapsed ? 'KP' : 'KubePilot'}
-        </div>
-        <Menu
-          key={`${expert ? 'expert' : 'simple'}-${collapsed ? 'popup' : 'inline'}`}
-          theme="dark"
-          mode="inline"
-          selectedKeys={selectedKeys}
-          openKeys={collapsed ? undefined : visibleOpenKeys}
-          onOpenChange={collapsed ? undefined : setOpenKeys}
-          items={visibleMenuItems}
-          onClick={handleMenuClick}
-        />
-      </Sider>
-      <Layout style={{ marginLeft: collapsed ? 80 : 200, transition: 'all 0.2s' }}>
+          {navigation}
+        </Drawer>
+      ) : (
+        <Sider
+          trigger={null}
+          collapsible
+          collapsed={collapsed}
+          style={{ overflow: 'auto', height: '100vh', position: 'fixed', inset: '0 auto 0 0', background: '#001529' }}
+        >
+          <div className="kp-brand" style={{ fontSize: collapsed ? 16 : 20 }}>
+            {collapsed ? 'KP' : 'KubePilot'}
+          </div>
+          {navigation}
+        </Sider>
+      )}
+      <Layout style={{ marginLeft: compact ? 0 : collapsed ? 80 : 200, transition: compact ? undefined : 'margin-left 0.2s' }}>
         <Header className="kp-header"
           style={{
-            padding: '0 24px',
+            padding: compact ? '0 8px' : '0 24px',
             background: colorBgContainer,
             display: 'flex',
             alignItems: 'center',
@@ -588,11 +600,13 @@ const MainLayout: React.FC = () => {
         >
           <Button
             type="text"
-            icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
-            onClick={() => setCollapsed(!collapsed)}
+            aria-label={compact ? '打开导航' : collapsed ? '展开导航' : '收起导航'}
+            aria-expanded={compact ? drawerOpen : !collapsed}
+            icon={compact || collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+            onClick={() => compact ? setDrawerOpen(true) : setCollapsed(!collapsed)}
             style={{ fontSize: 16, width: 48, height: 48 }}
           />
-          <Space size="middle">
+          <Space size={compact ? 6 : "middle"}>
             {hasPermission('deployments') && <Segmented value={expert ? 'expert' : 'simple'}
               options={[{label:'简洁模式',value:'simple'}, {label:'专业模式',value:'expert'}]}
               onChange={mode => {
@@ -601,7 +615,7 @@ const MainLayout: React.FC = () => {
                   navigate('/dashboard')
                 }
               }} />}
-            <Tooltip title="GitHub">
+            {!compact && <Tooltip title="GitHub">
               <Button
                 type="text"
                 icon={<GithubOutlined />}
@@ -609,19 +623,20 @@ const MainLayout: React.FC = () => {
                 target="_blank"
                 style={{ fontSize: 18 }}
               />
-            </Tooltip>
+            </Tooltip>}
             <Dropdown menu={{ items: userMenu }} placement="bottomRight">
               <Space style={{ cursor: 'pointer' }}>
                 <Avatar icon={<UserOutlined />} />
-                <span className="kp-username">{user?.real_name || user?.username || 'Admin'}</span>
+                {!compact && <span className="kp-username">{user?.real_name || user?.username || 'Admin'}</span>}
               </Space>
             </Dropdown>
           </Space>
         </Header>
         <Content
           style={{
-            margin: 24,
-            padding: 24,
+            margin: compact ? 8 : 24,
+            padding: compact ? 12 : 24,
+            minWidth: 0,
             background: colorBgContainer,
             borderRadius: borderRadiusLG,
             minHeight: 280,

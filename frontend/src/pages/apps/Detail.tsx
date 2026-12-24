@@ -16,8 +16,19 @@ import { inventoryLabel } from './inventory'
 function Instances({ app, t }: PanelProps) {
   const nav = useNavigate()
   const ai = useFeature('aiops', 'aiops', 'execute')
+  const canViewPods = useAuthStore(s => s.hasPermission('pods'))
   const [view, set] = useState<{ pod: string; container: string }>()
   const [containers, choose] = useState<Record<string, string>>({})
+  if (!app.pods && canViewPods) {
+    return (
+      <Alert
+        type="info"
+        showIcon
+        message="暂时无法核实哪些实例属于此应用。可到当前空间的 Pod 列表中核对名称和日志。"
+        action={<Button onClick={() => nav('/workloads/pods?' + paramsFor(t))}>查看空间 Pod</Button>}
+      />
+    )
+  }
   return (
     <>
       <Table<PodInfo>
@@ -156,7 +167,7 @@ function Panels({ refreshing, ...props }: PanelProps & { refreshing: boolean }) 
   const backup = useFeature('backup', 'backups', 'create')
   const [action, show] = useState<Action>()
   const [diagnosed, setDiagnosed] = useState(false)
-  const issues = findings(app)
+  const issues = findings(app, can('services', 'create'))
   const tab = params.get('tab') || 'overview'
   function go(key: string) {
     if (key === 'update' && can('deployments', 'edit')) {
@@ -306,7 +317,7 @@ function Panels({ refreshing, ...props }: PanelProps & { refreshing: boolean }) 
                   <div className="kp-row">
                     {quickLink(app, t)}
                     <Button type="link" onClick={() => go('network')}>
-                      管理访问
+                      {can('services', 'create') || can('services', 'edit') || can('ingresses', 'edit') || can('ingresses', 'create') ? '管理访问' : '查看访问'}
                     </Button>
                   </div>
                 </div>
@@ -377,11 +388,14 @@ function Panels({ refreshing, ...props }: PanelProps & { refreshing: boolean }) 
                   description="本地卷依赖所在节点，节点损坏时可能无法恢复。请核查快照或文件级备份是否覆盖重要目录。"
                 />
                 <div className="kp-toolbar">
-                  {can('deployments', 'edit') && !app.volumes.some((v) => v.type === 'PVC') && (
+                  {can('deployments', 'edit') && can('pvcs') && can('pods') && app.policies?.length === 0 &&
+                    app.desired <= 1 && !app.volumes.some((v) => v.type === 'PVC') && (
                     <Button onClick={() => show('storage')}>挂载已有卷</Button>
                   )}
                   {can('pvcs') && (
-                    <Button onClick={() => nav('/storage/pvcs?' + paramsFor(t))}>管理数据卷</Button>
+                    <Button onClick={() => nav('/storage/pvcs?' + paramsFor(t))}>
+                      {can('pvcs', 'create') || can('pvcs', 'edit') ? '管理数据卷' : '查看数据卷'}
+                    </Button>
                   )}
                   {backup && (
                     <Button

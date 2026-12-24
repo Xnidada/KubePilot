@@ -9,7 +9,12 @@ const routes = loadSource('layouts/menuRoute.ts')
 // navigation, mode changes and module refreshes, without requiring a browser.
 async function layout(url, { expert = true, can = () => true, modules = [], userId = 7, preferences } = {}) {
   const runner = hookRunner()
-  let menu, mode, refresh
+  let menu, mode, refresh, drawer, navToggle, onResize
+  const media = {
+    matches: false,
+    addEventListener(_, cb) { onResize = cb },
+    removeEventListener() { onResize = undefined },
+  }
   let location = new URL(url, 'https://example.test')
   const navigate = path => { location = new URL(path, location) }
   const auth = { user: { id: userId }, hasPermission: can }
@@ -25,6 +30,8 @@ async function layout(url, { expert = true, can = () => true, modules = [], user
   }, { localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) } })
   const jsx = (type, props) => {
     if (type === 'Menu') menu = props
+    if (type === 'Drawer') drawer = props
+    if (type === 'Button' && props['aria-label']?.endsWith('导航')) navToggle = props
     if (type === 'Segmented') mode = props
     return { type, props }
   }
@@ -32,16 +39,17 @@ async function layout(url, { expert = true, can = () => true, modules = [], user
     react: runner.react,
     'react/jsx-runtime': { jsx, jsxs: jsx },
     'react-router-dom': { useNavigate: () => navigate, useLocation: () => location },
-    antd: { Layout: {}, Menu: 'Menu', Segmented: 'Segmented', theme: { useToken: () => ({ token: {} }) } },
+    antd: { Layout: {}, Button: 'Button', Drawer: 'Drawer', Menu: 'Menu', Segmented: 'Segmented', theme: { useToken: () => ({ token: {} }) } },
     '@ant-design/icons': {},
     '../stores/auth': { useAuthStore },
     '../stores/mode': modeStore,
     '../api/modules': { listModules: async () => ({ data: modules.map(name => ({ name, enabled: true, healthy: true })) }) },
     '../hooks/useInterval': { useInterval: fn => { refresh = fn } },
     './menuRoute': routes,
-  }, { window: { innerWidth: 1280 }, URLSearchParams, sessionStorage: { getItem: () => null } })
+  }, { window: { innerWidth: 1280, matchMedia: () => media }, URLSearchParams, sessionStorage: { getItem: () => null } })
 
   function render() {
+    drawer = undefined
     runner.render(MainLayout)
     return menu
   }
@@ -49,6 +57,10 @@ async function layout(url, { expert = true, can = () => true, modules = [], user
   await new Promise(resolve => setImmediate(resolve))
   render()
   return {
+    get drawer() { return drawer },
+    get label() { return navToggle['aria-label'] },
+    compact(matches) { media.matches = matches; onResize(); render() },
+    toggle() { navToggle.onClick(); render() },
     get menu() { return menu },
     get mode() { return mode?.value },
     get location() { return location },
@@ -59,6 +71,22 @@ async function layout(url, { expert = true, can = () => true, modules = [], user
     async refresh(nextModules = modules) { modules = nextModules; await refresh(); return render() },
   }
 }
+
+test('compact navigation follows viewport changes and closes on route selection', async () => {
+  const h = await layout('/dashboard', { expert: false })
+  assert.equal(h.drawer, undefined)
+  h.compact(true)
+  assert.equal(h.label, '打开导航')
+  assert.equal(h.drawer.open, false)
+  h.toggle()
+  assert.equal(h.drawer.open, true)
+  h.click('/apps/new')
+  assert.equal(h.drawer.open, false)
+  assert.equal(h.location.pathname, '/apps/new')
+  h.compact(false)
+  assert.equal(h.drawer, undefined)
+  assert.equal(h.label, '收起导航')
+})
 
 test('dashboard is the first and only dashboard entry for both modes, including a read-only viewer', async () => {
   const can = (resource, action = 'view') => ['deployments', 'clusters', 'metrics'].includes(resource) && action === 'view'

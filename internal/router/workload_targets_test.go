@@ -19,6 +19,7 @@ import (
 	"github.com/kubepilot/kubepilot/internal/k8s"
 	"github.com/kubepilot/kubepilot/internal/middleware"
 	"github.com/kubepilot/kubepilot/internal/model"
+	"github.com/kubepilot/kubepilot/internal/pkg/crypto"
 	"github.com/kubepilot/kubepilot/internal/pkg/logger"
 	"github.com/kubepilot/kubepilot/internal/pkg/utils"
 	"github.com/kubepilot/kubepilot/internal/service/auth"
@@ -26,6 +27,7 @@ import (
 	"github.com/kubepilot/kubepilot/internal/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -96,12 +98,18 @@ users: [{name: test, user: {}}]
 	api.GET("/clusters/:id/workloads/deployments", workloads.ListDeployments)
 	api.GET("/clusters/:id/workloads/pods", workloads.ListPods)
 	api.POST("/clusters/:id/workloads/pods", workloads.CreatePod)
+	api.POST("/clusters/:id/workloads/ingresses", workloads.CreateIngress)
+	api.POST("/clusters/:id/workloads/networkpolicies", workloads.CreateNetworkPolicy)
+	api.POST("/clusters/:id/workloads/pvcs", workloads.CreatePVC)
 	api.POST("/clusters/:id/workloads/services", workloads.CreateService)
 	api.GET("/clusters/:id/workloads/services/:ns/:name", workloads.GetService)
 	api.PUT("/clusters/:id/workloads/services/:ns/:name", workloads.UpdateService)
 	api.POST("/clusters/:id/workloads/configmaps", workloads.CreateConfigMap)
 	api.GET("/clusters/:id/workloads/configmaps/:ns/:name", workloads.GetConfigMap)
 	api.PUT("/clusters/:id/workloads/configmaps/:ns/:name", workloads.UpdateConfigMap)
+	api.POST("/clusters/:id/workloads/secrets", workloads.CreateSecret)
+	api.GET("/clusters/:id/workloads/secrets/:ns/:name", workloads.GetSecret)
+	api.PUT("/clusters/:id/workloads/secrets/:ns/:name", workloads.UpdateSecret)
 	api.POST("/clusters/:id/workloads/deployments/enterprise", workloads.CreateEnterpriseDeployment)
 	api.PUT("/clusters/:id/workloads/deployments/:ns/:name", workloads.UpdateDeployment)
 	api.GET("/clusters/:id/workloads/deployments/:ns/:name", workloads.GetDeployment)
@@ -254,6 +262,125 @@ users: [{name: test, user: {}}]
 		request(t, operator, http.MethodPut, detail,
 			`{"containers":[{"name":"web","image":"web:v2"}]}`, http.StatusOK)
 		checkImage("web:v2")
+	})
+
+	t.Run("secret-metadata-and-text", func(t *testing.T) {
+		role := model.Role{Name: "text-fixture", Permissions: model.PermissionList{
+			{Resource: "secrets", Actions: []string{"view", "view_data", "create", "edit"}},
+		}.ToJSON()}
+		if err := db.Create(&role).Error; err != nil {
+			t.Fatal(err)
+		}
+		hash, err := crypto.HashPassword(password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		user := model.User{Username: "text-fixture", Email: "text@example.invalid", Password: hash, Status: 1, RoleID: role.ID}
+		if err := db.Create(&user).Error; err != nil {
+			t.Fatal(err)
+		}
+		viewer := loginAs(t, "viewer", "viewer")
+		if err := db.Create(&[]model.UserCluster{
+			{UserID: user.ID, ClusterID: 1, Namespace: "texts", PermissionLevel: "write"},
+			{UserID: user.ID, ClusterID: 1, Namespace: "metadata", PermissionLevel: "read"},
+			{UserID: viewer.User.ID, ClusterID: 1, Namespace: "texts", PermissionLevel: "read"},
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		editor := loginAs(t, user.Username, role.Name)
+		const base = "/clusters/1/workloads/secrets"
+		const item = base + "/texts/sample"
+		checkMetadata := func(raw []byte) {
+			t.Helper()
+			var res struct{ Data map[string]any }
+			if err := json.Unmarshal(raw, &res); err != nil {
+				t.Fatal(err)
+			}
+			if _, hasValues := res.Data["data"]; hasValues || res.Data["revealed"] != false ||
+				!reflect.DeepEqual(res.Data["keys"], []any{"mode"}) {
+				t.Fatal("expected key metadata only")
+			}
+		}
+		checkMetadata(request(t, editor, http.MethodPost, base+"?ns=texts",
+			`{"namespace":"texts","name":"sample","data":{"mode":"demo"}}`, http.StatusCreated))
+		checkMetadata(request(t, viewer, http.MethodGet, item, "", http.StatusOK))
+		checkMetadata(request(t, editor, http.MethodGet, item, "", http.StatusOK))
+		request(t, viewer, http.MethodGet, item+"?reveal=true", "", http.StatusForbidden)
+		request(t, editor, http.MethodGet, base+"/metadata/sample?reveal=true", "", http.StatusForbidden)
+		request(t, editor, http.MethodPut, item, `{"data":{"mode":" 示例=a "}}`, http.StatusOK)
+		var result struct {
+			Data struct {
+				Revealed bool
+				Data     map[string][]byte
+			}
+		}
+		raw := request(t, editor, http.MethodGet, item+"?reveal=true", "", http.StatusOK)
+		if err := json.Unmarshal(raw, &result); err != nil || !result.Data.Revealed || string(result.Data.Data["mode"]) != " 示例=a " {
+			t.Fatal("expected exact text round trip with the dedicated data permission")
+		}
+	})
+
+	t.Run("scoped-network-storage", func(t *testing.T) {
+		// These create actions are not granted to the built-in project roles.
+		// Use a separate fixture, leaving the seeded roles and accounts intact.
+		role := model.Role{Name: "network-storage", Permissions: model.PermissionList{
+			{Resource: "ingresses", Actions: []string{"view", "create"}},
+			{Resource: "networkpolicies", Actions: []string{"view", "create"}},
+			{Resource: "pvcs", Actions: []string{"view", "create"}},
+			{Resource: "namespaces", Actions: []string{"view"}},
+			{Resource: "services", Actions: []string{"view"}},
+		}.ToJSON()}
+		if err := db.Create(&role).Error; err != nil {
+			t.Fatal(err)
+		}
+		hash, err := crypto.HashPassword(password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		user := model.User{Username: "network-storage", Email: "network-storage@example.invalid", Password: hash, Status: 1, RoleID: role.ID}
+		if err := db.Create(&user).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&model.UserCluster{UserID: user.ID, ClusterID: 1, Namespace: "release", PermissionLevel: "write"}).Error; err != nil {
+			t.Fatal(err)
+		}
+		session := loginAs(t, user.Username, role.Name)
+		create := func(resource, body string, result any) {
+			t.Helper()
+			raw := request(t, session, http.MethodPost, "/clusters/1/workloads/"+resource+"?ns=release", body, http.StatusCreated)
+			if err := json.Unmarshal(raw, result); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const web = `"namespace":"release","host":"web.example.invalid","paths":[{"path":"/","service":"web","port":8080}]`
+		var ing struct{ Data networkingv1.Ingress }
+		create("ingresses", `{"name":"web",`+web+`}`, &ing)
+		if ing.Data.Namespace != "release" || ing.Data.Spec.IngressClassName != nil || len(ing.Data.Spec.Rules) != 1 {
+			t.Fatal("default Ingress class must be omitted")
+		}
+		httpRule := ing.Data.Spec.Rules[0].HTTP
+		if httpRule == nil || len(httpRule.Paths) != 1 || httpRule.Paths[0].Backend.Service == nil ||
+			httpRule.Paths[0].Backend.Service.Name != "web" || httpRule.Paths[0].Backend.Service.Port.Number != 8080 {
+			t.Fatal("backend service or port changed")
+		}
+		create("ingresses", `{"name":"other","class_name":"nginx",`+web+`}`, &ing)
+		if ing.Data.Spec.IngressClassName == nil || *ing.Data.Spec.IngressClassName != "nginx" {
+			t.Fatal("explicit Ingress class lost")
+		}
+		request(t, session, http.MethodPost, "/clusters/1/workloads/ingresses?ns=release",
+			`{"name":"empty","namespace":"release","host":"web.example.invalid","paths":[]}`, http.StatusBadRequest)
+		var policy struct{ Data networkingv1.NetworkPolicy }
+		create("networkpolicies", `{"name":"web","namespace":"release","pod_selector":{"app":"web"},"policy_types":["Ingress"]}`, &policy)
+		if policy.Data.Namespace != "release" || policy.Data.Spec.PodSelector.MatchLabels["app"] != "web" ||
+			!reflect.DeepEqual(policy.Data.Spec.PolicyTypes, []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}) {
+			t.Fatal("unexpected policy target or direction")
+		}
+		var claim struct{ Data corev1.PersistentVolumeClaim }
+		create("pvcs", `{"namespace":"release","name":"files","capacity":"1Gi","access_modes":["ReadWriteOnce"]}`, &claim)
+		if claim.Data.Namespace != "release" || claim.Data.Spec.Resources.Requests.Storage().String() != "1Gi" ||
+			!reflect.DeepEqual(claim.Data.Spec.AccessModes, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}) {
+			t.Fatal("unexpected volume request")
+		}
 	})
 
 	t.Run("namespace-config-and-service", func(t *testing.T) {

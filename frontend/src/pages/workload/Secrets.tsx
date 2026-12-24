@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import {
+  Alert,
   Card,
   Table,
   Tag,
@@ -25,183 +26,143 @@ import {
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { getSecrets, getSecret, createSecret, updateSecret, deleteSecret, Secret } from '../../api/resources'
-import { getClusterList, Cluster } from '../../api/cluster'
-import { getNamespaceNames } from '../../api/workload'
+import { useAuthStore } from '../../stores/auth'
+import { useScopedWorkloadList } from './useScopedWorkloadList'
 
 const { Title } = Typography
 const { TextArea } = Input
 
 const SecretManagement: React.FC = () => {
-  const [secrets, setSecrets] = useState<Secret[]>([])
-  const [loading, setLoading] = useState(false)
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [namespaces, setNamespaces] = useState<string[]>([])
-  const [selectedNamespace, setSelectedNamespace] = useState<string>('')
+  const {
+    rows: secrets, loading, tableLocale, refresh, scopeKey, isCurrent, canView, canSelectNamespace, acceptsNamespace,
+    clusters, selectedCluster, selectedNamespace, namespaces, setSelectedCluster, setSelectedNamespace,
+  } = useScopedWorkloadList('secrets', getSecrets)
+  const canCreate = useAuthStore(s => s.hasPermission('secrets', 'create'))
+  const canReadData = useAuthStore(s => s.hasPermission('secrets', 'view_data'))
+  const canEdit = useAuthStore(s => s.hasPermission('secrets', 'edit')) && canReadData
+  const canDelete = useAuthStore(s => s.hasPermission('secrets', 'delete'))
+  const request = useRef(0)
   const [searchText, setSearchText] = useState('')
   const [createModalVisible, setCreateModalVisible] = useState(false)
   const [editModalVisible, setEditModalVisible] = useState(false)
   const [detailModalVisible, setDetailModalVisible] = useState(false)
-  const [selectedSecret, setSelectedSecret] = useState<any>(null)
-  const [showValues, setShowValues] = useState(false)
+  const [selectedSecret, setSelectedSecret] = useState<Secret>()
+  const [values, setValues] = useState<Record<string, string>>()
   const [form] = Form.useForm()
   const [editForm] = Form.useForm()
 
-  useEffect(() => {
-    fetchClusters()
-  }, [])
-
-  useEffect(() => {
-    if (selectedCluster) {
-      fetchNamespaces()
-      fetchSecrets()
-    }
-  }, [selectedCluster, selectedNamespace])
-
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data && res.data.length > 0) {
-        setSelectedCluster(res.data[0].id)
-      }
-    } catch (error) {
-      console.error('Failed to fetch clusters:', error)
-    }
+  const closeDialogs = () => {
+    request.current++
+    setCreateModalVisible(false)
+    setDetailModalVisible(false)
+    setEditModalVisible(false)
+    setValues(undefined)
+    setSelectedSecret(undefined)
+    form.resetFields()
+    editForm.resetFields()
   }
 
-  const fetchNamespaces = async () => {
-    try {
-      const res = await getNamespaceNames(selectedCluster)
-      setNamespaces(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch namespaces:', error)
-    }
-  }
+  useLayoutEffect(() => {
+    closeDialogs()
+    setSearchText('')
+    return () => { request.current++ }
+  }, [scopeKey, canReadData, canEdit, canCreate])
 
-  const fetchSecrets = async () => {
-    setLoading(true)
-    try {
-      const res = await getSecrets(selectedCluster, selectedNamespace || undefined)
-      setSecrets(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch secrets:', error)
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const decodeBase64 = (str: string) => {
-    try {
-      return atob(str)
-    } catch {
-      return str
-    }
-  }
-
-  const encodeBase64 = (str: string) => {
-    return btoa(str)
-  }
-
-  const handleCreate = async (values: any) => {
-    try {
-      const data: Record<string, string> = {}
-      if (values.data) {
-        values.data.split('\n').forEach((line: string) => {
-          const [key, ...valueParts] = line.split('=')
-          if (key && valueParts.length > 0) {
-            data[key.trim()] = encodeBase64(valueParts.join('=').trim())
-          }
-        })
-      }
-      await createSecret(selectedCluster, {
-        namespace: values.namespace,
-        name: values.name,
-        type: values.type || 'Opaque',
-        data,
-      })
-      message.success('Secret 创建成功')
-      setCreateModalVisible(false)
-      form.resetFields()
-      fetchSecrets()
-    } catch (error) {
-      console.error('Create failed:', error)
-    }
-  }
-
-  const handleEdit = async (record: Secret) => {
-    try {
-      const res = await getSecret(selectedCluster, record.namespace, record.name, true)
-      if (!res.data?.revealed) {
-        message.error('当前账号无权查看 Secret 明文，无法编辑')
+  // The write API accepts string values, while Kubernetes byte slices are
+  // encoded by JSON on reads. Preserve UTF-8, spaces and embedded equals signs.
+  const formData = (text: string = '') => {
+    const data: Record<string, string> = Object.create(null)
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim()) continue
+      const separator = line.indexOf('=')
+      const key = line.slice(0, separator).trim()
+      if (separator < 1 || !/^[-.\w]+$/.test(key) || key in data) {
+        message.error('请每行填写一个 key=value，键名不可为空或重复')
         return
       }
-      setSelectedSecret(res.data)
-      const dataStr = Object.entries(res.data.data || {})
-        .map(([k, v]) => `${k}=${decodeBase64(v as string)}`)
-        .join('\n')
-      editForm.setFieldsValue({ data: dataStr })
-      setEditModalVisible(true)
-    } catch (error: any) {
-      message.error(error?.response?.data?.message || '无法加载 Secret 明文')
+      data[key] = line.slice(separator + 1)
+    }
+    return data
+  }
+
+  const handleCreate = async (input: { name: string; namespace: string; type?: string; data?: string }) => {
+    if (!canCreate || !acceptsNamespace(input.namespace)) return
+    const data = formData(input.data)
+    if (!data) return
+    try {
+      await createSecret(selectedCluster, { ...input, data })
+      if (!isCurrent()) return
+      message.success('Secret 创建成功')
+      closeDialogs()
+      void refresh()
+    } catch {
+      if (isCurrent()) message.error('Secret 创建失败')
     }
   }
 
-  const handleUpdate = async (values: any) => {
-    if (!selectedSecret) return
+  const handleUpdate = async (input: { data?: string }) => {
+    if (!selectedSecret || !canEdit || !isCurrent()) return
+    const data = formData(input.data)
+    if (!data) return
     try {
-      const data: Record<string, string> = {}
-      if (values.data) {
-        values.data.split('\n').forEach((line: string) => {
-          const [key, ...valueParts] = line.split('=')
-          if (key && valueParts.length > 0) {
-            data[key.trim()] = encodeBase64(valueParts.join('=').trim())
-          }
-        })
-      }
       await updateSecret(selectedCluster, selectedSecret.namespace, selectedSecret.name, { data })
+      if (!isCurrent()) return
       message.success('Secret 更新成功')
-      setEditModalVisible(false)
-      editForm.resetFields()
-      fetchSecrets()
-    } catch (error) {
-      console.error('Update failed:', error)
+      closeDialogs()
+      void refresh()
+    } catch {
+      if (isCurrent()) message.error('Secret 更新失败')
     }
   }
 
   const handleDelete = async (record: Secret) => {
+    if (!canDelete || !isCurrent()) return
     try {
       await deleteSecret(selectedCluster, record.namespace, record.name)
+      if (!isCurrent()) return
       message.success('Secret 已删除')
-      fetchSecrets()
-    } catch (error) {
-      console.error('Delete failed:', error)
+      void refresh()
+    } catch {
+      if (isCurrent()) message.error('Secret 删除失败')
     }
   }
 
-  const handleViewDetail = async (record: Secret) => {
-    try {
-      const res = await getSecret(selectedCluster, record.namespace, record.name, false)
-      setSelectedSecret(res.data)
-      setShowValues(false)
-      setDetailModalVisible(true)
-    } catch (error) {
-      console.error('Failed to fetch secret:', error)
-    }
+  const handleViewDetail = (record: Secret) => {
+    if (!canView || !isCurrent()) return
+    request.current++
+    setSelectedSecret(record)
+    setValues(undefined)
+    setDetailModalVisible(true)
   }
 
-  const handleRevealValues = async () => {
-    if (!selectedSecret) return
+  const readValues = async (record: Secret, edit: boolean) => {
+    if (!canReadData || (edit && !canEdit) || !isCurrent()) return
+    const id = ++request.current
     try {
-      const res = await getSecret(selectedCluster, selectedSecret.namespace, selectedSecret.name, true)
-      if (!res.data?.revealed) {
-        message.error('当前账号无权查看 Secret 明文')
+      const res = await getSecret(selectedCluster, record.namespace, record.name, true)
+      if (!isCurrent() || id !== request.current) return
+      if (!res.data?.revealed || res.data.name !== record.name || res.data.namespace !== record.namespace) {
+        message.error('无法确认所选 Secret，请刷新后重试')
         return
       }
-      setSelectedSecret(res.data)
-      setShowValues(true)
-    } catch (error: any) {
-      message.error(error?.response?.data?.message || '无权查看 Secret 明文')
+      const entries = Object.entries(res.data.data || {}).map(([key, encoded]) => {
+        const bytes = Uint8Array.from(atob(encoded as string), ch => ch.charCodeAt(0))
+        const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+        return [key, text] as const
+      })
+      if (!edit) {
+        setValues(Object.fromEntries(entries))
+        return
+      }
+      if (entries.some(([, text]) => /[\r\n\0]/.test(text))) {
+        message.warning('多行或二进制数据不能用单行表单安全编辑，已保留原内容。')
+        return
+      }
+      setSelectedSecret(record)
+      editForm.setFieldsValue({ data: entries.map(([key, text]) => key + '=' + text).join('\n') })
+      setEditModalVisible(true)
+    } catch {
+      if (isCurrent() && id === request.current) message.error('无法读取为文本，请核对权限和数据格式')
     }
   }
 
@@ -254,33 +215,35 @@ const SecretManagement: React.FC = () => {
           <Tooltip title="查看详情">
             <Button type="link" icon={<EyeOutlined />} onClick={() => handleViewDetail(record)} />
           </Tooltip>
-          <Tooltip title="编辑">
-            <Button type="link" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
-          </Tooltip>
-          <Popconfirm title="确定删除吗？" onConfirm={() => handleDelete(record)}>
+          {canEdit && <Tooltip title="编辑">
+            <Button type="link" icon={<EditOutlined />} onClick={() => readValues(record, true)} />
+          </Tooltip>}
+          {canDelete && <Popconfirm title="确定删除吗？" onConfirm={() => handleDelete(record)}>
             <Tooltip title="删除">
               <Button type="link" danger icon={<DeleteOutlined />} />
             </Tooltip>
-          </Popconfirm>
+          </Popconfirm>}
         </Space>
       ),
     },
   ]
 
+  if (!canView) return <Alert type="info" showIcon message="当前角色没有查看 Secret 的权限。" />
+
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div className="kp-resource-toolbar">
         <Title level={4}>Secret</Title>
-        <Space>
+        <Space wrap>
           <Select
-            value={selectedCluster}
+            value={selectedCluster || undefined}
             onChange={setSelectedCluster}
             style={{ width: 200 }}
             placeholder="选择集群"
             options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
           />
           <Select
-            value={selectedNamespace}
+            value={selectedNamespace || undefined}
             onChange={setSelectedNamespace}
             style={{ width: 150 }}
             placeholder="所有命名空间"
@@ -294,26 +257,30 @@ const SecretManagement: React.FC = () => {
             onChange={(e) => setSearchText(e.target.value)}
             style={{ width: 200 }}
           />
-          <Button icon={<SyncOutlined />} onClick={fetchSecrets}>刷新</Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalVisible(true)}>创建</Button>
+          <Button icon={<SyncOutlined />} disabled={!selectedCluster} onClick={refresh}>刷新</Button>
+          {canCreate && <Button type="primary" disabled={!canSelectNamespace} icon={<PlusOutlined />} onClick={() => {
+            request.current++
+            form.setFieldValue('namespace', selectedNamespace || (namespaces.length === 1 ? namespaces[0] : undefined))
+            setCreateModalVisible(true)
+          }}>创建</Button>}
         </Space>
       </div>
 
       <Card>
-        <Table columns={columns} dataSource={secrets} rowKey={(r) => `${r.namespace}/${r.name}`} loading={loading} />
+        <Table scroll={{ x: 'max-content' }} columns={columns} dataSource={secrets} locale={tableLocale} rowKey={(r) => `${r.namespace}/${r.name}`} loading={loading} />
       </Card>
 
       {/* 创建 Modal */}
       <Modal
         title="创建 Secret"
-        open={createModalVisible}
+        open={canCreate && createModalVisible}
         onCancel={() => { setCreateModalVisible(false); form.resetFields() }}
         onOk={() => form.submit()}
         width={600}
       >
         <Form form={form} layout="vertical" onFinish={handleCreate}>
           <Form.Item name="namespace" label="命名空间" rules={[{ required: true }]}>
-            <Select options={namespaces.map(ns => ({ label: ns, value: ns }))} />
+            <Select disabled={!!selectedNamespace} options={namespaces.map(ns => ({ label: ns, value: ns }))} />
           </Form.Item>
           <Form.Item name="name" label="名称" rules={[{ required: true }]}>
             <Input placeholder="secret 名称" />
@@ -328,8 +295,8 @@ const SecretManagement: React.FC = () => {
               ]}
             />
           </Form.Item>
-          <Form.Item name="data" label="数据 (key=value 格式，每行一条)" help="值会自动进行 Base64 编码">
-            <TextArea rows={8} placeholder="username=admin&#10;password=secret123" />
+          <Form.Item name="data" label="数据 (key=value 格式，每行一条)" extra="每行填写一项，等号后的空格将被保留。">
+            <TextArea rows={8} placeholder="key=value" autoComplete="off" />
           </Form.Item>
         </Form>
       </Modal>
@@ -337,14 +304,14 @@ const SecretManagement: React.FC = () => {
       {/* 编辑 Modal */}
       <Modal
         title={`编辑 Secret: ${selectedSecret?.name}`}
-        open={editModalVisible}
-        onCancel={() => { setEditModalVisible(false); editForm.resetFields() }}
+        open={canEdit && editModalVisible}
+        onCancel={closeDialogs}
         onOk={() => editForm.submit()}
         width={600}
       >
         <Form form={editForm} layout="vertical" onFinish={handleUpdate}>
-          <Form.Item name="data" label="数据 (key=value 格式，每行一条)" help="值会自动进行 Base64 编码">
-            <TextArea rows={10} />
+          <Form.Item name="data" label="数据 (key=value 格式，每行一条)" extra="每行填写一项，等号后的空格将被保留。">
+            <TextArea rows={10} autoComplete="off" />
           </Form.Item>
         </Form>
       </Modal>
@@ -353,7 +320,7 @@ const SecretManagement: React.FC = () => {
       <Modal
         title={`Secret: ${selectedSecret?.name}`}
         open={detailModalVisible}
-        onCancel={() => setDetailModalVisible(false)}
+        onCancel={closeDialogs}
         footer={null}
         width={700}
       >
@@ -361,43 +328,21 @@ const SecretManagement: React.FC = () => {
           <div>
             <p><strong>命名空间:</strong> {selectedSecret.namespace}</p>
             <p><strong>类型:</strong> {selectedSecret.type}</p>
-            <div style={{ marginBottom: 16 }}>
-              <Button
-                icon={showValues ? <EyeInvisibleOutlined /> : <EyeOutlined />}
-                onClick={() => {
-                  if (showValues) {
-                    setShowValues(false)
-                    return
-                  }
-                  if (selectedSecret.revealed) {
-                    setShowValues(true)
-                    return
-                  }
-                  handleRevealValues()
-                }}
-              >
-                {showValues ? '隐藏值' : '显示值（需 view_data 权限）'}
-              </Button>
-            </div>
-            <p><strong>Keys:</strong> {(selectedSecret.keys || Object.keys(selectedSecret.data || {})).join(', ') || '-'}</p>
-            <p><strong>数据:</strong></p>
+            {canReadData && (
+              <div style={{ marginBottom: 16 }}>
+                <Button
+                  icon={values ? <EyeInvisibleOutlined /> : <EyeOutlined />}
+                  onClick={() => values ? setValues(undefined) : readValues(selectedSecret, false)}
+                >
+                  {values ? '隐藏值' : '显示值'}
+                </Button>
+              </div>
+            )}
+            <p><strong>键名</strong> {(selectedSecret.keys || []).join(', ') || '-'}</p>
             <pre style={{ background: '#f5f5f5', padding: 16, borderRadius: 8, maxHeight: 400, overflow: 'auto' }}>
-              {showValues && selectedSecret.revealed
-                ? JSON.stringify(
-                    Object.fromEntries(
-                      Object.entries(selectedSecret.data || {}).map(([k, v]) => [
-                        k,
-                        decodeBase64(v as string),
-                      ])
-                    ),
-                    null,
-                    2
-                  )
-                : JSON.stringify(
-                    Object.fromEntries((selectedSecret.keys || []).map((k: string) => [k, '******'])),
-                    null,
-                    2
-                  )}
+              {JSON.stringify(canReadData && values
+                ? values
+                : Object.fromEntries((selectedSecret.keys || []).map(k => [k, '******'])), null, 2)}
             </pre>
           </div>
         )}

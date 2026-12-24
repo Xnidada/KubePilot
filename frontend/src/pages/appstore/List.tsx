@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Button, Card, Empty, Alert, Spin, Tag, Input, Space, Select } from 'antd'
+import { Button, Card, Empty, Alert, Spin, Tag, Input, Select } from 'antd'
 import {
   CloudServerOutlined,
   DatabaseOutlined,
@@ -7,7 +7,7 @@ import {
   ToolOutlined,
   SearchOutlined,
 } from '@ant-design/icons'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { catalog, type CatalogItem } from '../../api/apps'
 import { useAuthStore } from '../../stores/auth'
 import { errorText } from '../apps/scope'
@@ -15,10 +15,9 @@ import { useFeature } from '../apps/Shared'
 
 export default function AppStoreList() {
   const nav = useNavigate()
+  const location = useLocation()
   const [params] = useSearchParams()
   const [items, set] = useState<CatalogItem[]>()
-  const [category, filter] = useState('全部')
-  const [search, query] = useState('')
   const [error, setError] = useState('')
   const enabled = useFeature('appstore')
   const allowed = useAuthStore(
@@ -34,6 +33,16 @@ export default function AppStoreList() {
     return <Alert showIcon type="info" message="应用商店未启用或当前账号没有查看权限，请联系管理员。" />
   if (error) return <Alert type="error" message={error} />
   if (!items) return <Spin />
+  const categories = ['全部', ...new Set(items.map((v) => v.category))]
+  const saved = location.state?.catalog
+  const search = typeof saved?.search === 'string' ? saved.search : ''
+  const category = categories.includes(saved?.category) ? saved.category : '全部'
+  // Keep the filters on this history entry, including when the wizard navigates back.
+  const change = (patch: { search?: string; category?: string }) =>
+    nav({ search: location.search }, {
+      replace: true,
+      state: { ...location.state, catalog: { search, category, ...patch } },
+    })
   const list = items.filter(
     (v) =>
       (category === '全部' || v.category === category) &&
@@ -48,22 +57,24 @@ export default function AppStoreList() {
         </div>
         <Button onClick={() => nav('/apps?' + params)}>已安装应用</Button>
       </div>
-      <Space wrap style={{ marginBottom: 20 }}>
+      <div className="kp-toolbar">
         <Input
+          style={{ width: 240, maxWidth: '100%' }}
           prefix={<SearchOutlined />}
           placeholder="查找模板"
           allowClear
-          onChange={(e) => query(e.target.value)}
+          value={search}
+          onChange={(e) => change({ search: e.target.value })}
         />
         <Select
           aria-label="应用分类"
           style={{ minWidth: 140 }}
-          options={['全部', ...new Set(items.map((v) => v.category))].map((value) => ({ label: value, value }))}
+          options={categories.map((value) => ({ label: value, value }))}
           value={category}
-          onChange={filter}
+          onChange={(category) => change({ category })}
         />
         <span className="kp-muted">{list.length} 个模板</span>
-      </Space>
+      </div>
       {!allowed && (
         <Alert type="info" message="当前账号可以浏览模板。如需安装，请申请应用商店和应用创建权限。" />
       )}
@@ -83,7 +94,7 @@ export default function AppStoreList() {
                   <CloudServerOutlined />
                 )}
               </span>
-              <div className="kp-flex">
+              <div className="kp-flex" style={{ minWidth: 'min(100px, 100%)' }}>
                 <div className="kp-item-title">{v.name}</div>
                 <span className="kp-muted">{v.category}</span>
               </div>
@@ -103,7 +114,7 @@ export default function AppStoreList() {
                 onClick={() => {
                   const next = new URLSearchParams(params)
                   next.set('template', v.id)
-                  nav('/apps/new?' + next)
+                  nav('/apps/new?' + next, { state: { source: 'appstore' } })
                 }}
               >
                 配置安装

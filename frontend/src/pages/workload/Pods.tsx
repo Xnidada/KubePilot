@@ -190,9 +190,9 @@ const WorkloadPods: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div className="kp-resource-toolbar">
         <Title level={4}>Pod</Title>
-        <Space>
+        <Space wrap>
           <Select value={selectedCluster || undefined} onChange={setSelectedCluster} style={{ width: 200 }} options={clusters.map(c => ({ label: clusterName(c), value: c.id }))} />
           <Select value={selectedNamespace || undefined} onChange={setSelectedNamespace} style={{ width: 150 }} placeholder="所有命名空间" allowClear options={namespaces.map(ns => ({ label: ns, value: ns }))} />
           <Input placeholder="搜索..." prefix={<SearchOutlined />} value={searchText} onChange={(e) => setSearchText(e.target.value)} style={{ width: 200 }} />
@@ -208,7 +208,7 @@ const WorkloadPods: React.FC = () => {
       {/* 批量操作栏 */}
       {canBatch && selectedRowKeys.length > 0 && (
         <Card style={{ marginBottom: 16 }}>
-          <Space>
+          <Space wrap>
             <Text strong>已选择 {selectedRowKeys.length} 项</Text>
             <Button disabled={loading} danger icon={<DeleteOutlined />} onClick={handleBatchDelete}>批量删除</Button>
             <Button type="link" onClick={() => setSelectedRowKeys([])}>取消选择</Button>
@@ -218,6 +218,7 @@ const WorkloadPods: React.FC = () => {
 
       <Card>
         <Table
+          scroll={{ x: 'max-content' }}
           columns={columns}
           dataSource={dataSource}
           pagination={pagination}

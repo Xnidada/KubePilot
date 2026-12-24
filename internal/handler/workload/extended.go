@@ -3,6 +3,7 @@ package workload
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -12,7 +13,9 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // ==================== StatefulSet ====================
@@ -218,6 +221,33 @@ func (h *Handler) DeleteDaemonSet(c *gin.Context) {
 
 // ==================== Job ====================
 
+func jobListStatus(job *batchv1.Job) string {
+	if job.DeletionTimestamp != nil {
+		return "Terminating"
+	}
+	for _, condition := range job.Status.Conditions {
+		if condition.Status != corev1.ConditionTrue {
+			continue
+		}
+		switch condition.Type {
+		case batchv1.JobComplete:
+			return "Complete"
+		case batchv1.JobFailed:
+			return "Failed"
+		}
+	}
+	if job.Status.Succeeded > 0 && job.Spec.Completions != nil && job.Status.Succeeded >= *job.Spec.Completions {
+		return "Complete"
+	}
+	if job.Spec.Suspend != nil && *job.Spec.Suspend {
+		return "Stopped"
+	}
+	if job.Status.Active > 0 {
+		return "Active"
+	}
+	return "Pending"
+}
+
 // ListJobs 获取Job列表
 func (h *Handler) ListJobs(c *gin.Context) {
 	clusterID, err := strconv.ParseUint(c.Param("id"), 10, 32)
@@ -246,13 +276,15 @@ func (h *Handler) ListJobs(c *gin.Context) {
 	}
 
 	type JobInfo struct {
-		Name        string   `json:"name"`
-		Namespace   string   `json:"namespace"`
-		Status      string   `json:"status"`
-		Completions int32    `json:"completions"`
-		Succeeded   int32    `json:"succeeded"`
-		Age         string   `json:"age"`
-		Images      []string `json:"images"`
+		UID         types.UID `json:"uid"`
+		Scheduled   bool      `json:"scheduled"`
+		Name        string    `json:"name"`
+		Namespace   string    `json:"namespace"`
+		Status      string    `json:"status"`
+		Completions int32     `json:"completions"`
+		Succeeded   int32     `json:"succeeded"`
+		Age         string    `json:"age"`
+		Images      []string  `json:"images"`
 	}
 
 	allowed := authz.AllowedNamespaceSet(c)
@@ -268,24 +300,18 @@ func (h *Handler) ListJobs(c *gin.Context) {
 			images = append(images, c.Image)
 		}
 
-		status := "Active"
-		if job.DeletionTimestamp != nil {
-			status = "Terminating"
-		} else if job.Status.Succeeded > 0 && job.Spec.Completions != nil && job.Status.Succeeded >= *job.Spec.Completions {
-			status = "Complete"
-		} else if job.Status.Failed > 0 {
-			status = "Failed"
-		}
-
 		var completions int32
 		if job.Spec.Completions != nil {
 			completions = *job.Spec.Completions
 		}
 
+		_, scheduled := job.Labels["kubepilot/task-id"]
 		result = append(result, JobInfo{
+			UID:         job.UID,
+			Scheduled:   scheduled,
 			Name:        job.Name,
 			Namespace:   job.Namespace,
-			Status:      status,
+			Status:      jobListStatus(&job),
 			Completions: completions,
 			Succeeded:   job.Status.Succeeded,
 			Age:         timeSince(job.CreationTimestamp.Time),
@@ -294,6 +320,14 @@ func (h *Handler) ListJobs(c *gin.Context) {
 	}
 
 	response.Success(c, result)
+}
+
+func jobDeleteOptions(c *gin.Context) metav1.DeleteOptions {
+	var options metav1.DeleteOptions
+	if uid := types.UID(c.Query("uid")); uid != "" {
+		options.Preconditions = &metav1.Preconditions{UID: &uid}
+	}
+	return options
 }
 
 // DeleteJob 删除Job
@@ -313,7 +347,7 @@ func (h *Handler) DeleteJob(c *gin.Context) {
 	}
 
 	ctx := context.Background()
-	err = client.Clientset.BatchV1().Jobs(namespace).Delete(ctx, name, metav1.DeleteOptions{})
+	err = client.Clientset.BatchV1().Jobs(namespace).Delete(ctx, name, jobDeleteOptions(c))
 	if err != nil {
 		response.InternalError(c, err.Error())
 		return
@@ -352,16 +386,18 @@ func (h *Handler) ListCronJobs(c *gin.Context) {
 	}
 
 	type CronJobInfo struct {
-		Name         string   `json:"name"`
-		Namespace    string   `json:"namespace"`
-		Schedule     string   `json:"schedule"`
-		Suspend      bool     `json:"suspend"`
-		Active       int      `json:"active"`
-		LastSchedule string   `json:"last_schedule"`
-		Age          string   `json:"age"`
-		Images       []string `json:"images"`
-		Command      []string `json:"command"`
-		Args         []string `json:"args"`
+		UID          types.UID `json:"uid"`
+		Generation   int64     `json:"generation"`
+		Name         string    `json:"name"`
+		Namespace    string    `json:"namespace"`
+		Schedule     string    `json:"schedule"`
+		Suspend      bool      `json:"suspend"`
+		Active       int       `json:"active"`
+		LastSchedule string    `json:"last_schedule"`
+		Age          string    `json:"age"`
+		Images       []string  `json:"images"`
+		Command      []string  `json:"command"`
+		Args         []string  `json:"args"`
 	}
 
 	allowed := authz.AllowedNamespaceSet(c)
@@ -394,6 +430,8 @@ func (h *Handler) ListCronJobs(c *gin.Context) {
 		}
 
 		result = append(result, CronJobInfo{
+			UID:          cj.UID,
+			Generation:   cj.Generation,
 			Name:         cj.Name,
 			Namespace:    cj.Namespace,
 			Schedule:     cj.Spec.Schedule,
@@ -427,7 +465,7 @@ func (h *Handler) DeleteCronJob(c *gin.Context) {
 	}
 
 	ctx := context.Background()
-	err = client.Clientset.BatchV1().CronJobs(namespace).Delete(ctx, name, metav1.DeleteOptions{})
+	err = client.Clientset.BatchV1().CronJobs(namespace).Delete(ctx, name, jobDeleteOptions(c))
 	if err != nil {
 		response.InternalError(c, err.Error())
 		return
@@ -669,6 +707,35 @@ func (h *Handler) GetStatefulSet(c *gin.Context) {
 	response.Success(c, sts)
 }
 
+// The workload forms expose CPU and memory only. Decode Kubernetes quantities
+// at binding time so invalid values are rejected instead of silently dropped.
+type workloadFormResources struct {
+	CPURequest    *resource.Quantity `json:"cpu_request"`
+	CPULimit      *resource.Quantity `json:"cpu_limit"`
+	MemoryRequest *resource.Quantity `json:"memory_request"`
+	MemoryLimit   *resource.Quantity `json:"memory_limit"`
+}
+
+func (r workloadFormResources) requirements() corev1.ResourceRequirements {
+	list := func(cpu, memory *resource.Quantity) corev1.ResourceList {
+		if cpu == nil && memory == nil {
+			return nil
+		}
+		values := corev1.ResourceList{}
+		if cpu != nil {
+			values[corev1.ResourceCPU] = *cpu
+		}
+		if memory != nil {
+			values[corev1.ResourceMemory] = *memory
+		}
+		return values
+	}
+	return corev1.ResourceRequirements{
+		Requests: list(r.CPURequest, r.MemoryRequest),
+		Limits:   list(r.CPULimit, r.MemoryLimit),
+	}
+}
+
 // CreateStatefulSet 创建StatefulSet
 func (h *Handler) CreateStatefulSet(c *gin.Context) {
 	clusterID, err := strconv.ParseUint(c.Param("id"), 10, 32)
@@ -678,11 +745,13 @@ func (h *Handler) CreateStatefulSet(c *gin.Context) {
 	}
 
 	var req struct {
-		Namespace string `json:"namespace" binding:"required"`
-		Name      string `json:"name" binding:"required"`
-		Replicas  int32  `json:"replicas"`
-		Image     string `json:"image" binding:"required"`
-		Ports     []struct {
+		Namespace   string                `json:"namespace" binding:"required"`
+		Name        string                `json:"name" binding:"required"`
+		Replicas    int32                 `json:"replicas"`
+		Image       string                `json:"image" binding:"required"`
+		ServiceName string                `json:"service_name"`
+		Resources   workloadFormResources `json:"resources"`
+		Ports       []struct {
 			ContainerPort int32 `json:"containerPort"`
 		} `json:"ports"`
 	}
@@ -692,6 +761,9 @@ func (h *Handler) CreateStatefulSet(c *gin.Context) {
 	}
 	if !authz.EnsureScope(c, "statefulsets", "create", uint(clusterID), req.Namespace) {
 		return
+	}
+	if req.ServiceName == "" {
+		req.ServiceName = req.Name
 	}
 
 	client, err := k8s.Manager.GetClient(uint(clusterID))
@@ -711,7 +783,8 @@ func (h *Handler) CreateStatefulSet(c *gin.Context) {
 			Namespace: req.Namespace,
 		},
 		Spec: appsv1.StatefulSetSpec{
-			Replicas: &req.Replicas,
+			ServiceName: req.ServiceName,
+			Replicas:    &req.Replicas,
 			Selector: &metav1.LabelSelector{
 				MatchLabels: map[string]string{"app": req.Name},
 			},
@@ -722,9 +795,10 @@ func (h *Handler) CreateStatefulSet(c *gin.Context) {
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{
 						{
-							Name:  req.Name,
-							Image: req.Image,
-							Ports: ports,
+							Name:      req.Name,
+							Image:     req.Image,
+							Ports:     ports,
+							Resources: req.Resources.requirements(),
 						},
 					},
 				},
@@ -827,9 +901,10 @@ func (h *Handler) CreateDaemonSet(c *gin.Context) {
 	}
 
 	var req struct {
-		Namespace string `json:"namespace" binding:"required"`
-		Name      string `json:"name" binding:"required"`
-		Image     string `json:"image" binding:"required"`
+		Namespace string                `json:"namespace" binding:"required"`
+		Name      string                `json:"name" binding:"required"`
+		Image     string                `json:"image" binding:"required"`
+		Resources workloadFormResources `json:"resources"`
 		Ports     []struct {
 			ContainerPort int32 `json:"containerPort"`
 		} `json:"ports"`
@@ -869,9 +944,10 @@ func (h *Handler) CreateDaemonSet(c *gin.Context) {
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{
 						{
-							Name:  req.Name,
-							Image: req.Image,
-							Ports: ports,
+							Name:      req.Name,
+							Image:     req.Image,
+							Ports:     ports,
+							Resources: req.Resources.requirements(),
 						},
 					},
 				},
@@ -970,12 +1046,12 @@ func (h *Handler) CreateJob(c *gin.Context) {
 	}
 
 	var req struct {
-		Namespace   string `json:"namespace" binding:"required"`
-		Name        string `json:"name" binding:"required"`
-		Image       string `json:"image" binding:"required"`
+		Namespace   string   `json:"namespace" binding:"required"`
+		Name        string   `json:"name" binding:"required"`
+		Image       string   `json:"image" binding:"required"`
 		Command     []string `json:"command"`
-		Completions *int32 `json:"completions"`
-		Parallelism *int32 `json:"parallelism"`
+		Completions *int32   `json:"completions"`
+		Parallelism *int32   `json:"parallelism"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request: "+err.Error())
@@ -1061,13 +1137,16 @@ func (h *Handler) CreateCronJob(c *gin.Context) {
 	}
 
 	var req struct {
-		Namespace string   `json:"namespace" binding:"required"`
-		Name      string   `json:"name" binding:"required"`
-		Schedule  string   `json:"schedule" binding:"required"`
-		Image     string   `json:"image" binding:"required"`
-		Command   []string `json:"command"`
-		Args      []string `json:"args"`
-		Suspend   bool     `json:"suspend"`
+		Namespace         string                `json:"namespace" binding:"required"`
+		Name              string                `json:"name" binding:"required"`
+		Schedule          string                `json:"schedule" binding:"required"`
+		Image             string                `json:"image" binding:"required"`
+		Command           []string              `json:"command"`
+		Args              []string              `json:"args"`
+		Suspend           bool                  `json:"suspend"`
+		Resources         workloadFormResources `json:"resources"`
+		SuccessfulHistory *int32                `json:"successful_history" binding:"omitempty,gte=0"`
+		FailedHistory     *int32                `json:"failed_history" binding:"omitempty,gte=0"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request: "+err.Error())
@@ -1089,8 +1168,10 @@ func (h *Handler) CreateCronJob(c *gin.Context) {
 			Namespace: req.Namespace,
 		},
 		Spec: batchv1.CronJobSpec{
-			Schedule: req.Schedule,
-			Suspend:  &req.Suspend,
+			Schedule:                   req.Schedule,
+			Suspend:                    &req.Suspend,
+			SuccessfulJobsHistoryLimit: req.SuccessfulHistory,
+			FailedJobsHistoryLimit:     req.FailedHistory,
 			JobTemplate: batchv1.JobTemplateSpec{
 				Spec: batchv1.JobSpec{
 					Template: corev1.PodTemplateSpec{
@@ -1098,10 +1179,11 @@ func (h *Handler) CreateCronJob(c *gin.Context) {
 							RestartPolicy: corev1.RestartPolicyNever,
 							Containers: []corev1.Container{
 								{
-									Name:    req.Name,
-									Image:   req.Image,
-									Command: req.Command,
-									Args:    req.Args,
+									Name:      req.Name,
+									Image:     req.Image,
+									Command:   req.Command,
+									Args:      req.Args,
+									Resources: req.Resources.requirements(),
 								},
 							},
 						},
@@ -1132,11 +1214,13 @@ func (h *Handler) UpdateCronJob(c *gin.Context) {
 	name := c.Param("name")
 
 	var req struct {
-		Schedule *string  `json:"schedule"`
-		Suspend  *bool    `json:"suspend"`
-		Image    string   `json:"image"`
-		Command  []string `json:"command"`
-		Args     []string `json:"args"`
+		UID        types.UID `json:"uid"`
+		Generation int64     `json:"generation"`
+		Schedule   *string   `json:"schedule"`
+		Suspend    *bool     `json:"suspend"`
+		Image      string    `json:"image"`
+		Command    []string  `json:"command"`
+		Args       []string  `json:"args"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request: "+err.Error())
@@ -1156,6 +1240,11 @@ func (h *Handler) UpdateCronJob(c *gin.Context) {
 		return
 	}
 
+	if cj.DeletionTimestamp != nil || (req.UID != "" && cj.UID != req.UID) ||
+		(req.Generation != 0 && cj.Generation != req.Generation) {
+		response.Error(c, http.StatusConflict, "CronJob 已变化，请刷新后重新确认")
+		return
+	}
 	if req.Schedule != nil {
 		cj.Spec.Schedule = *req.Schedule
 	}

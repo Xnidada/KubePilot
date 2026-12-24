@@ -17,7 +17,7 @@ import {
   Tag,
 } from 'antd'
 import { ArrowRightOutlined, CheckCircleOutlined, SafetyCertificateOutlined } from '@ant-design/icons'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { catalog, deploy, preview, type CatalogItem, type Check, type Install } from '../../api/apps'
 import { Environment, appPath, envName, errorText, paramsFor, type Scope } from './scope'
 import ComposeDraft from './ComposeDraft'
@@ -42,6 +42,7 @@ export default function Wizard(scope: Scope) {
   const [template, setTemplate] = useState<CatalogItem>()
   const [error, setError] = useState('')
   useEffect(() => {
+    setError('')
     if (!id) return
     let active = true
     catalog()
@@ -62,7 +63,7 @@ export default function Wizard(scope: Scope) {
   if (id && template?.id !== id) return <Spin />
   return (
     <InstallForm
-      key={id || 'image'}
+      key={JSON.stringify([id, params.get('registry')])}
       {...scope}
       template={id ? template : undefined}
       registry={params.get('registry') || undefined}
@@ -77,6 +78,7 @@ function InstallForm({
   registry,
 }: Scope & { template?: CatalogItem; registry?: string }) {
   const nav = useNavigate()
+  const fromStore = useLocation().state?.source === 'appstore'
   const { data, failure, reload } = useOptions(t)
   const store = useFeature('appstore')
   const [form] = Form.useForm<Install>()
@@ -103,14 +105,15 @@ function InstallForm({
     access: 'internal',
     replicas: 1,
     resources: { cpu: template && template.memory >= 1024 ? 1000 : 500, memory: template?.memory || 512 },
-    pullSecret: registry,
+    pullSecret: registry && data?.registries?.includes(registry) ? registry : undefined,
     env: template?.inputs?.map((v) => ({ name: v.name, secret: v.secret, value: v.value || '' })) || [],
     storage: { mount: template?.mount || '/data', size: 5 },
     scale: { min: 1, max: 3, cpu: 70 },
   }
   if (failure) return <Alert type="warning" message={failure} action={<Button onClick={reload}>重试</Button>} />
   if (!data) return <Spin />
-  const back = () => nav('/apps?' + paramsFor(t))
+  const back = () => fromStore ? nav(-1) : nav('/apps?' + paramsFor(t))
+  const backLabel = fromStore ? '返回应用商店' : '返回我的应用'
   const advanced = () => nav('/workloads/deployments/create?' + paramsFor(t))
   if (data.grants.deployments && !data.grants.services)
     return (
@@ -120,7 +123,7 @@ function InstallForm({
         subTitle="当前空间允许创建工作负载，暂未授权创建 Service。可通过高级部署运行容器，需要网络入口时请联系管理员。"
         extra={<Space wrap>
           <Button type="primary" onClick={advanced}>高级部署</Button>
-          <Button onClick={back}>返回我的应用</Button>
+          <Button onClick={back}>{backLabel}</Button>
         </Space>}
       />
     )
@@ -130,7 +133,20 @@ function InstallForm({
         status="403"
         title="此空间没有所需的发布权限"
         subTitle="请联系管理员开通应用和服务创建权限。使用模板还需要商店安装权限。"
-        extra={<Button onClick={back}>返回我的应用</Button>}
+        extra={<Button onClick={back}>{backLabel}</Button>}
+      />
+    )
+  const createVolume = data.grants.pvcs && data.grants.view_hpas
+  const reuseVolume = data.grants.reuse_claim && data.claims.length > 0
+  const storageAvailable = createVolume || reuseVolume
+  const scalingAvailable = data.grants.hpas && data.grants.view_hpas
+  if (template?.mount && !storageAvailable)
+    return (
+      <Result
+        status="info"
+        title="此模板需要持久化存储"
+        subTitle="当前空间无法创建或复用数据卷。请核对数据卷和自动扩容策略的查看权限，或选择无需数据卷的模板。"
+        extra={<Button onClick={back}>{backLabel}</Button>}
       />
     )
   const selectedClass = data.classes.find((v) => (storageClass ? v.name === storageClass : v.default))
@@ -139,6 +155,14 @@ function InstallForm({
     setBusy('preview')
     try {
       const request = normalize({ ...v, template: template?.id }, storage, scale)
+      if (request.pullSecret && !data.registries.includes(request.pullSecret)) {
+        fail('所选仓库凭据在当前空间不可用，请重新选择。')
+        return
+      }
+      if (request.storage && !request.storage.existing && !createVolume) {
+        fail('当前空间不能新建数据卷，请选择已有数据卷。')
+        return
+      }
       if (request.storage?.existing) {
         const volume = data.claims.find((claim) => claim.name === request.storage?.existing)
         if (!volume) {
@@ -205,7 +229,7 @@ function InstallForm({
             {partial.uid && partial.remaining.some((step) => /域名|入口/.test(step)) && (
               <Button onClick={() => nav(appPath(t, partial.name, 'network'))}>检查并补齐入口</Button>
             )}
-            <Button onClick={back}>查看应用列表</Button>
+            <Button onClick={() => nav('/apps?' + paramsFor(t))}>查看应用列表</Button>
             {!partial.uid && (
               <Button
                 onClick={() => {
@@ -237,12 +261,16 @@ function InstallForm({
       <div hidden={!!plan}>
         <div className="kp-row">
           <strong>{template ? '从模板安装 · ' + template.name : '使用容器镜像'}</strong>
-          <Space wrap>
-            {store && <Button onClick={() => nav('/appstore?' + paramsFor(t))}>选择商店模板</Button>}
+          <div className="kp-wizard-tools">
+            {store && <Button onClick={() => fromStore ? nav(-1) : nav('/appstore?' + paramsFor(t))}>选择商店模板</Button>}
             <Button onClick={advanced}>高级部署</Button>
             {!template && (
               <ComposeDraft
                 apply={(draft) => {
+                  if (draft.storage && !createVolume) {
+                    fail('此草稿要求新建数据卷，当前空间缺少相应权限。请核对后再填写。')
+                    return
+                  }
                   setStorage(!!draft.storage)
                   setScale(false)
                   form.setFieldValue('storage', draft.storage || { mount: '/data', size: 5 })
@@ -257,9 +285,12 @@ function InstallForm({
                 }}
               />
             )}
-          </Space>
+          </div>
         </div>
         {template && <Alert style={{ marginTop: 14 }} type="info" showIcon message={template.description} />}
+        {registry && !defaults.pullSecret && (
+          <Alert type="warning" showIcon message="原仓库凭据在当前空间不可用，已取消选择。请确认镜像拉取方式。" />
+        )}
         {data.warnings?.map((v, i) => (
           <Alert key={i} type="warning" message={v} />
         ))}
@@ -306,24 +337,25 @@ function InstallForm({
                 />
               </Form.Item>
             </div>
-            <Space wrap align="baseline">
-              <Form.Item name="pullSecret" label="私有仓库凭据（可选）">
-                <Select
-                  style={{ minWidth: 215 }}
-                  allowClear
-                  placeholder="公共镜像无需填写"
-                  options={choices(data.registries)}
-                />
+            {data.grants.view_secrets && (
+              <Form.Item className="kp-registry-field" label="私有仓库凭据（可选）" htmlFor="pullSecret">
+                <div className="kp-field-action">
+                  <Form.Item name="pullSecret" noStyle>
+                    <Select allowClear placeholder="公共镜像无需填写" options={choices(data.registries)} />
+                  </Form.Item>
+                  {data.grants.secrets && (
+                    <Credential
+                      t={t}
+                      kind="registry"
+                      after={(name) => {
+                        reload()
+                        form.setFieldValue('pullSecret', name)
+                      }}
+                    />
+                  )}
+                </div>
               </Form.Item>
-              <Credential
-                t={t}
-                kind="registry"
-                after={(name) => {
-                  reload()
-                  form.setFieldValue('pullSecret', name)
-                }}
-              />
-            </Space>
+            )}
           </section>
           <section className="kp-panel">
             <h3>谁需要访问</h3>
@@ -367,7 +399,7 @@ function InstallForm({
               <Switch
                 aria-label="永久保存文件"
                 checked={storage}
-                disabled={!!template?.mount}
+                disabled={!!template?.mount || !storageAvailable}
                 onChange={(checked) => {
                   setStorage(checked)
                   if (checked) {
@@ -377,7 +409,9 @@ function InstallForm({
                 }}
               />
             </div>
-            {!storage ? (
+            {!storageAvailable ? (
+              <p className="kp-muted">当前空间无法新建或复用数据卷。持久化还需要查看自动扩容策略的权限。</p>
+            ) : !storage ? (
               <p className="kp-muted">未挂载数据卷。容器重建或更新后，写入容器的文件可能丢失。</p>
             ) : (
               <>
@@ -385,18 +419,18 @@ function InstallForm({
                   <Form.Item label="保存目录" name={['storage', 'mount']} rules={required}>
                     <Input readOnly={!!template?.mount} placeholder="/data" />
                   </Form.Item>
-                  <Form.Item label="选用已有数据卷" name={['storage', 'existing']}>
+                  {reuseVolume && <Form.Item label="选用已有数据卷" name={['storage', 'existing']}
+                    rules={createVolume ? [] : [{ required: true, message: '请选择可复用的数据卷' }]}>
                     <Select
-                      allowClear
-                      placeholder="新建独占数据卷"
+                      allowClear={createVolume}
+                      placeholder={createVolume ? '新建独占数据卷' : '请选择已有数据卷'}
                       options={data.claims.map((v) => ({
                         value: v.name,
                         label: `${v.name} · ${v.size} · ${v.status}`,
                       }))}
                     />
-                  </Form.Item>
-                  {existing && <ClaimNotice data={data} selected={existing} />}
-                  {!existing && (
+                  </Form.Item>}
+                  {!existing && createVolume && (
                     <>
                       <Form.Item label="新建容量" name={['storage', 'size']} rules={required}>
                         <InputNumber min={1} max={16384} precision={0} addonAfter="GiB" />
@@ -414,6 +448,7 @@ function InstallForm({
                     </>
                   )}
                 </div>
+                {existing && <ClaimNotice data={data} selected={existing} />}
                 <Alert
                   type="warning"
                   showIcon
@@ -433,17 +468,17 @@ function InstallForm({
               />
             </div>
             <CapacityFields />
-            <div className="kp-toolbar">
+            <div className="kp-replica-controls">
               <Form.Item name="replicas" label="初始实例数" rules={required}>
                 <InputNumber disabled={storage} min={1} max={100} precision={0} />
               </Form.Item>
-              {!storage && data.grants.hpas && (
-                <Space>
-                  自动扩容 <Switch aria-label="自动扩容" checked={scale} onChange={setScale} />
-                </Space>
+              {!storage && scalingAvailable && (
+                <Form.Item label="自动扩容" htmlFor="kp-autoscale">
+                  <Switch id="kp-autoscale" aria-label="自动扩容" checked={scale} onChange={setScale} />
+                </Form.Item>
               )}
             </div>
-            {scale && <ScaleFields />}
+            {scale && <ScaleFields checkInitial />}
           </section>
           <section className="kp-panel">
             <h3>环境变量</h3>
@@ -467,7 +502,7 @@ function InstallForm({
             ]}
           />
           {problem && <Alert style={{ marginTop: 16 }} message={problem} type="error" showIcon />}
-          <div className="kp-toolbar">
+          <div className="kp-toolbar kp-wizard-footer">
             <Button
               type="primary"
               htmlType="submit"

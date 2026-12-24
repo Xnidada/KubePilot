@@ -214,7 +214,7 @@ function ConfigMapList({ scope }: { scope: ReturnType<typeof useWorkloadScope> }
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div className="kp-resource-toolbar">
         <Title level={4}>ConfigMap</Title>
         <Space wrap>
           <Select
@@ -250,7 +250,7 @@ function ConfigMapList({ scope }: { scope: ReturnType<typeof useWorkloadScope> }
       </div>
 
       <Card>
-        <Table columns={columns} dataSource={configMaps} rowKey={(r) => `${r.namespace}/${r.name}`} loading={loading} />
+        <Table scroll={{ x: 'max-content' }} columns={columns} dataSource={configMaps} rowKey={(r) => `${r.namespace}/${r.name}`} loading={loading} />
       </Card>
 
       {((dialog?.kind === 'create' && canCreate) || (editing && canEdit && canView)) && (

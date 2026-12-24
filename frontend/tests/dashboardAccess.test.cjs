@@ -37,11 +37,14 @@ async function dashboard(permissions, options) {
   const { calls, cluster, resources, useAuthStore } = fixtures(permissions, options)
   const runner = hookRunner()
   const values = {}
-  let warning, columns, progress
+  let warning, columns, progress, tableScroll
   const jsx = (type, props) => {
     if (type === 'Statistic') values[props.title] = props.value
     if (type === 'Alert') warning = props.message
-    if (type === 'Table') columns = props.columns
+    if (type === 'Table') {
+      columns = props.columns
+      tableScroll = props.scroll
+    }
     if (type === 'Progress') progress = true
     return { type, props }
   }
@@ -62,8 +65,17 @@ async function dashboard(permissions, options) {
   await new Promise(resolve => setImmediate(resolve))
   runner.render(Dashboard)
   runner.unmount()
-  return { calls, values, warning, columns, progress }
+  return { calls, values, warning, columns, progress, tableScroll }
 }
+
+test('wide cluster details scroll inside the table without dropping columns at narrow widths', async () => {
+  const detailed = await dashboard(['clusters', 'metrics'], { wide: true })
+  assert.equal(detailed.tableScroll.x, 'max-content')
+  assert.ok(detailed.columns.some(c => c.dataIndex === 'memory_capacity'))
+  const limited = await dashboard(['namespaces'], { wide: false })
+  assert.equal(limited.tableScroll.x, 'max-content')
+  assert.equal(limited.columns.length, 2)
+})
 
 test('cluster picker selects the right paginated endpoint and does not retry using different permissions', async () => {
   for (const [permissions, path] of [

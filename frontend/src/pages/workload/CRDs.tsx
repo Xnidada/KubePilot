@@ -1,31 +1,44 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useState } from 'react'
 import {
-  Card, Table, Tag, Button, Space, Typography, Select, Input, Spin, Collapse, Badge, Row, Col, Statistic, Modal, message, Popconfirm
+  Card, Table, Tag, Button, Space, Typography, Input, Collapse, Badge, Row, Col, Statistic, Modal, message, Popconfirm
 } from 'antd'
 import {
   SyncOutlined, SearchOutlined, ApiOutlined, FolderOutlined, CloudServerOutlined,
   EyeOutlined, DeleteOutlined, UnorderedListOutlined, PlusOutlined, EditOutlined
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { getClusterList, Cluster } from '../../api/cluster'
+import { useMonitorScope, useMonitorQuery } from '../../hooks/useMonitoring'
+import { useAuthStore } from '../../stores/auth'
 import { get, post, put, del } from '../../api/request'
 import { CRDResource, filterCRDGroups, groupCRDs } from './crdGroups'
 
-const { Title, Text } = Typography
+const { Text } = Typography
+const loadCRDs = async (id: number) =>
+  (await get<{ data: CRDResource[] }>(`/clusters/${id}/workloads/crds`)).data
 
 const CRDManagement: React.FC = () => {
-  const [crds, setCrds] = useState<CRDResource[]>([])
-  const [loading, setLoading] = useState(false)
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
+  const scope = useMonitorScope('crds')
+  const selectedCluster = scope.id
+  const canView = useAuthStore(s => s.hasPermission('custom_resources', 'view'))
+  const canCreate = useAuthStore(s => s.hasPermission('custom_resources', 'create'))
+  const canEdit = useAuthStore(s => s.hasPermission('custom_resources', 'edit'))
+  const canDelete = useAuthStore(s => s.hasPermission('custom_resources', 'delete'))
+  const list = useMonitorQuery(selectedCluster, loadCRDs, '无法读取集群 CRD 列表')
+  const crds = list.data || []
   const [searchText, setSearchText] = useState('')
   const [expandedGroups, setExpandedGroups] = useState<string[]>([])
 
   // Custom resource list state
-  const [resourceListVisible, setResourceListVisible] = useState(false)
-  const [selectedCRD, setSelectedCRD] = useState<CRDResource | null>(null)
-  const [customResources, setCustomResources] = useState<any[]>([])
-  const [resourceLoading, setResourceLoading] = useState(false)
+  const [selection, setSelection] = useState<{ id: number; crd: CRDResource }>()
+  const selectedCRD = selection?.id === selectedCluster ? selection?.crd : undefined
+  const loadResources = useCallback(async (id: number) => {
+    if (!selectedCRD) return []
+    const res = await get<{ data: { items: any[] } }>(
+      `/clusters/${id}/workloads/crds/${selectedCRD.group}/${selectedCRD.version}/${selectedCRD.name}`,
+    )
+    return res.data.items || []
+  }, [selectedCRD])
+  const resources = useMonitorQuery(canView && selectedCRD ? selectedCluster : undefined, loadResources, '无法读取自定义资源')
 
   // Resource detail state
   const [detailVisible, setDetailVisible] = useState(false)
@@ -37,59 +50,34 @@ const CRDManagement: React.FC = () => {
   const [editResource, setEditResource] = useState<any>(null)
   const [jsonInput, setJsonInput] = useState('')
 
-  useEffect(() => { fetchClusters() }, [])
-  useEffect(() => { if (selectedCluster) { fetchCRDs() } }, [selectedCluster])
-
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data?.length > 0) setSelectedCluster(res.data[0].id)
-    } catch (e) { console.error(e) }
-  }
-
-  const fetchCRDs = async () => {
-    setLoading(true)
-    try {
-      const res = await get<{ code: number; data: CRDResource[] }>(`/clusters/${selectedCluster}/workloads/crds`)
-      setCrds(res.data || [])
-    } catch (e) { console.error(e) }
-    finally { setLoading(false) }
-  }
-
-  const fetchCustomResources = useCallback(async (crd: CRDResource) => {
-    setResourceLoading(true)
-    setSelectedCRD(crd)
-    setResourceListVisible(true)
-    try {
-      const res = await get<{ code: number; data: any }>(
-        `/clusters/${selectedCluster}/workloads/crds/${crd.group}/${crd.version}/${crd.name}`
-      )
-      setCustomResources(res.data?.items || [])
-    } catch (e) {
-      console.error(e)
-      message.error('获取资源列表失败')
-    } finally {
-      setResourceLoading(false)
-    }
-  }, [selectedCluster])
+  useLayoutEffect(() => {
+    setSelection(undefined)
+    setSelectedResource(null)
+    setDetailVisible(false)
+    setCreateVisible(false)
+    setEditVisible(false)
+    setEditResource(null)
+    setJsonInput('')
+    setExpandedGroups([])
+    setSearchText('')
+  }, [selectedCluster, canView])
 
   const handleCreate = async () => {
-    if (!selectedCRD || !jsonInput) return
+    if (!canCreate || !selectedCluster || !selectedCRD || !jsonInput) return
     try {
       const data = JSON.parse(jsonInput)
       await post(`/clusters/${selectedCluster}/workloads/crds/${selectedCRD.group}/${selectedCRD.version}/${selectedCRD.name}`, data)
       message.success('创建成功')
       setCreateVisible(false)
       setJsonInput('')
-      fetchCustomResources(selectedCRD)
+      resources.refresh()
     } catch (e: any) {
       message.error(e.message || '创建失败')
     }
   }
 
   const handleEdit = async () => {
-    if (!selectedCRD || !editResource || !jsonInput) return
+    if (!canEdit || !selectedCluster || !selectedCRD || !editResource || !jsonInput) return
     try {
       const data = JSON.parse(jsonInput)
       const name = editResource.metadata?.name
@@ -103,14 +91,14 @@ const CRDManagement: React.FC = () => {
       setEditVisible(false)
       setJsonInput('')
       setEditResource(null)
-      fetchCustomResources(selectedCRD)
+      resources.refresh()
     } catch (e: any) {
       message.error(e.message || '更新失败')
     }
   }
 
   const handleDeleteResource = async (resource: any) => {
-    if (!selectedCRD) return
+    if (!canDelete || !selectedCluster || !selectedCRD) return
     try {
       const name = resource.metadata?.name
       const namespace = resource.metadata?.namespace
@@ -120,7 +108,7 @@ const CRDManagement: React.FC = () => {
       }
       await del(url)
       message.success('删除成功')
-      fetchCustomResources(selectedCRD)
+      resources.refresh()
     } catch (e) {
       console.error(e)
       message.error('删除失败')
@@ -135,16 +123,16 @@ const CRDManagement: React.FC = () => {
     { title: 'Version', dataIndex: 'version', key: 'version' },
     { title: '命名空间', dataIndex: 'namespaced', key: 'namespaced', render: (v) => v ? <Tag color="green">是</Tag> : <Tag>否</Tag> },
     {
-      title: '操作', key: 'action', width: 200,
+      title: '操作', key: 'action', width: 200, hidden: !canView,
       render: (_, record) => (
         <Space size="small">
-          <Button type="link" icon={<UnorderedListOutlined />} onClick={() => fetchCustomResources(record)}>
+          <Button type="link" icon={<UnorderedListOutlined />} onClick={() => selectedCluster && setSelection({ id: selectedCluster, crd: record })}>
             查看资源
           </Button>
         </Space>
       ),
     },
-  ], [fetchCustomResources])
+  ], [selectedCluster, canView])
 
   const groupItems = useMemo(() => filteredGroups.map(group => ({
     key: group.group,
@@ -157,6 +145,7 @@ const CRDManagement: React.FC = () => {
     ),
     children: (
       <Table
+        scroll={{ x: 'max-content' }}
         columns={crdColumns}
         dataSource={group.resources}
         rowKey={(r) => `${r.group}/${r.kind}`}
@@ -197,45 +186,35 @@ const CRDManagement: React.FC = () => {
           <Button type="link" icon={<EyeOutlined />} onClick={() => { setSelectedResource(record); setDetailVisible(true) }}>
             详情
           </Button>
-          <Button type="link" icon={<EditOutlined />} onClick={() => {
+          {canEdit && <Button type="link" icon={<EditOutlined />} onClick={() => {
             setEditResource(record)
             setJsonInput(JSON.stringify(record, null, 2))
             setEditVisible(true)
           }}>
             编辑
-          </Button>
-          <Popconfirm title="确定删除？" onConfirm={() => handleDeleteResource(record)}>
+          </Button>}
+          {canDelete && <Popconfirm title="确定删除？" onConfirm={() => handleDeleteResource(record)}>
             <Button type="link" danger icon={<DeleteOutlined />}>
               删除
             </Button>
-          </Popconfirm>
+          </Popconfirm>}
         </Space>
       ),
     },
   ]
 
+  const header = scope.header('CRD 管理', (
+    <>
+      <Input placeholder="搜索 CRD..." prefix={<SearchOutlined />} value={searchText}
+        onChange={e => setSearchText(e.target.value)} style={{ width: 300 }} />
+      <Button icon={<SyncOutlined />} loading={list.loading} onClick={list.refresh}>刷新</Button>
+    </>
+  ))
+  if (!list.data) return <>{header}{list.notice}</>
+
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-        <Title level={4}>CRD 管理</Title>
-        <Space>
-          <Select
-            value={selectedCluster}
-            onChange={setSelectedCluster}
-            style={{ width: 200 }}
-            options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
-          />
-          <Input
-            placeholder="搜索 CRD..."
-            prefix={<SearchOutlined />}
-            value={searchText}
-            onChange={(e) => setSearchText(e.target.value)}
-            style={{ width: 300 }}
-          />
-          <Button icon={<SyncOutlined />} onClick={fetchCRDs}>刷新</Button>
-        </Space>
-      </div>
-
+      {header}
       <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
         <Col span={8}>
           <Card>
@@ -254,24 +233,18 @@ const CRDManagement: React.FC = () => {
         </Col>
       </Row>
 
-      {loading ? (
-        <div style={{ textAlign: 'center', padding: 50 }}>
-          <Spin size="large" />
-        </div>
-      ) : (
-        <Collapse
-          activeKey={expandedGroups}
-          onChange={(keys) => setExpandedGroups(keys as string[])}
-          items={groupItems}
-        />
-      )}
+      <Collapse
+        activeKey={expandedGroups}
+        onChange={keys => setExpandedGroups(keys as string[])}
+        items={groupItems}
+      />
 
       {/* Custom Resources List Modal */}
       <Modal
         title={`${selectedCRD?.kind || 'Custom Resources'} 列表`}
-        open={resourceListVisible}
-        onCancel={() => setResourceListVisible(false)}
-        footer={
+        open={canView && !!selectedCRD}
+        onCancel={() => setSelection(undefined)}
+        footer={canCreate ? (
           <Button type="primary" icon={<PlusOutlined />} onClick={() => {
             setJsonInput(JSON.stringify({
               apiVersion: `${selectedCRD?.group}/${selectedCRD?.version}`,
@@ -286,23 +259,23 @@ const CRDManagement: React.FC = () => {
           }}>
             创建资源
           </Button>
-        }
+        ) : null}
         width={1000}
       >
-        <Table
+        {resources.notice}
+        {resources.data && <Table
           columns={resourceColumns}
-          dataSource={customResources}
-          rowKey={(r) => r.metadata?.name || Math.random().toString()}
-          loading={resourceLoading}
+          dataSource={resources.data}
+          rowKey={r => r.metadata?.uid || `${r.metadata?.namespace}/${r.metadata?.name}`}
           pagination={{ pageSize: 10 }}
           size="small"
-        />
+        />}
       </Modal>
 
       {/* Resource Detail Modal */}
       <Modal
         title={`资源详情: ${selectedResource?.metadata?.name}`}
-        open={detailVisible}
+        open={canView && detailVisible}
         onCancel={() => setDetailVisible(false)}
         footer={null}
         width={800}
@@ -315,7 +288,7 @@ const CRDManagement: React.FC = () => {
       {/* Create Resource Modal */}
       <Modal
         title={`创建 ${selectedCRD?.kind || 'Resource'}`}
-        open={createVisible}
+        open={canCreate && createVisible}
         onCancel={() => { setCreateVisible(false); setJsonInput('') }}
         onOk={handleCreate}
         width={800}
@@ -343,7 +316,7 @@ const CRDManagement: React.FC = () => {
       {/* Edit Resource Modal */}
       <Modal
         title={`编辑 ${selectedCRD?.kind || 'Resource'}: ${editResource?.metadata?.name}`}
-        open={editVisible}
+        open={canEdit && editVisible}
         onCancel={() => { setEditVisible(false); setJsonInput(''); setEditResource(null) }}
         onOk={handleEdit}
         width={800}

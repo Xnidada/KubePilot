@@ -188,9 +188,9 @@ const WorkloadServices: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div className="kp-resource-toolbar">
         <Title level={4}>Service</Title>
-        <Space>
+        <Space wrap>
           <Select
             value={selectedCluster || undefined}
             onChange={setSelectedCluster}
@@ -228,6 +228,7 @@ const WorkloadServices: React.FC = () => {
 
       <Card>
         <Table
+          scroll={{ x: 'max-content' }}
           columns={canEdit || canDelete ? columns : columns.filter(column => column.key !== 'action')}
           dataSource={services}
           rowKey={record => record.namespace + '/' + record.name}

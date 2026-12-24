@@ -1,6 +1,6 @@
 import { useState, useEffect, type ReactNode } from 'react'
 import { Alert, Button, Empty, Select, Space, Spin, Tag } from 'antd'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { getClusterList, type Cluster } from '../../api/cluster'
 import { getNamespaceNames } from '../../api/workload'
 import { useAuthStore } from '../../stores/auth'
@@ -55,6 +55,7 @@ export function TargetPicker({
   locked?: boolean
 }) {
   const [params, setParams] = useSearchParams()
+  const location = useLocation()
   const user = useAuthStore((s) => s.user)
   const canCreate = useAuthStore((s) => s.hasPermission('clusters', 'create'))
   const nav = useNavigate()
@@ -108,7 +109,8 @@ export function TargetPicker({
     const copy = new URLSearchParams(params)
     copy.set('cluster', String(next))
     copy.set('ns', space)
-    setParams(copy, { replace: true })
+    if (next !== cluster?.id || space !== ns) copy.delete('registry')
+    setParams(copy, { replace: true, state: location.state })
   }
   if (failure)
     return (
@@ -155,36 +157,38 @@ export function TargetPicker({
         {locked && cluster ? (
           <Environment cluster={cluster} ns={ns} />
         ) : (
-          <Space wrap>
-            <span>运行环境</span>
-            <Select
-              aria-label="运行环境"
-              showSearch
-              optionFilterProp="label"
-              placeholder="选择集群"
-              value={cluster?.id}
-              style={{ minWidth: 190 }}
-              options={clusters.map((x) => ({ value: x.id, label: clusterName(x) }))}
-              onChange={(v) => select(v, '')}
-            />
-            <span>项目空间</span>
-            <Select
-              aria-label="项目空间"
-              placeholder="选择命名空间"
-              style={{ minWidth: 185 }}
-              showSearch
-              optionFilterProp="label"
-              loading={!!cluster && !names}
-              disabled={!cluster}
-              value={ns || (allowAll ? '' : undefined)}
-              options={[
-                ...(allowAll ? [{ value: '', label: '全部授权空间' }] : []),
-                ...(names || []).map((v) => ({ label: v, value: v })),
-              ]}
-              onChange={(v) => cluster && select(cluster.id, v)}
-            />
+          <div className="kp-targets">
+            <div className="kp-target">
+              <span>运行环境</span>
+              <Select
+                aria-label="运行环境"
+                showSearch
+                optionFilterProp="label"
+                placeholder="选择集群"
+                value={cluster?.id}
+                options={clusters.map((x) => ({ value: x.id, label: clusterName(x) }))}
+                onChange={(v) => select(v, '')}
+              />
+            </div>
+            <div className="kp-target">
+              <span>项目空间</span>
+              <Select
+                aria-label="项目空间"
+                placeholder="选择命名空间"
+                showSearch
+                optionFilterProp="label"
+                loading={!!cluster && !names}
+                disabled={!cluster}
+                value={ns || (allowAll ? '' : undefined)}
+                options={[
+                  ...(allowAll ? [{ value: '', label: '全部授权空间' }] : []),
+                  ...(names || []).map((v) => ({ label: v, value: v })),
+                ]}
+                onChange={(v) => cluster && select(cluster.id, v)}
+              />
+            </div>
             {cluster && envName(cluster) === '生产' && <Tag color="red">生产环境</Tag>}
-          </Space>
+          </div>
         )}
         {cluster && cluster.status !== 'connected' && <Tag color="warning">连接状态待核实</Tag>}
       </div>

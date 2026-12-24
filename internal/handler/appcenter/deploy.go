@@ -68,6 +68,10 @@ func (r *request) options(c *gin.Context) {
 	for _, pair := range [][2]string{{"deployments", "create"}, {"services", "create"}, {"secrets", "create"}, {"ingresses", "create"}, {"pvcs", "create"}, {"hpas", "create"}, {"appstore", "create"}} {
 		grants[pair[0]] = r.can(pair[0], pair[1])
 	}
+	// Storage and scaling both require a check for existing HPA policies.
+	grants["view_hpas"] = r.can("hpas", "view")
+	grants["reuse_claim"] = grants["view_hpas"] && r.can("pvcs", "view") && r.can("pods", "view")
+	grants["view_secrets"] = r.can("secrets", "view")
 	response.Success(c, gin.H{"classes": classes, "ingresses": ingresses, "claims": claims, "registries": registries, "certs": certs, "warnings": warnings, "grants": grants})
 }
 

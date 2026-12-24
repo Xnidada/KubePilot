@@ -2,6 +2,7 @@ import { Button, Divider, Form, Input, InputNumber, Select, Space, Switch } from
 import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons'
 import type { ContainerDetail } from '../api/workload'
 import { readOnlyProbe } from './deploymentEdit'
+import './deploymentForm.css'
 
 export default function DeploymentContainerFields({ index, existing }: { index: number; existing?: ContainerDetail[] }) {
   const form = Form.useFormInstance()
@@ -15,7 +16,7 @@ export default function DeploymentContainerFields({ index, existing }: { index: 
         {(fields, { add, remove }) => (
           <>
             {fields.map(({ key, name }) => (
-              <Space wrap align="baseline" key={key}>
+              <div className="kp-volume-mount" key={key}>
                 <Form.Item
                   name={[name, 'name']}
                   label="存储卷"
@@ -23,7 +24,6 @@ export default function DeploymentContainerFields({ index, existing }: { index: 
                 >
                   <Select
                     placeholder="先在数据存储中添加"
-                    style={{ minWidth: 190 }}
                     options={volumes
                       .filter((v?: { name?: string }) => v?.name)
                       .map((v: { name: string }) => ({ value: v.name, label: v.name }))}
@@ -39,11 +39,15 @@ export default function DeploymentContainerFields({ index, existing }: { index: 
                 <Form.Item name={[name, 'sub_path']} label="卷内子路径">
                   <Input placeholder="可选，如 uploads" />
                 </Form.Item>
-                <Form.Item name={[name, 'read_only']} label="只读" valuePropName="checked">
-                  <Switch />
+                <Form.Item label="只读" htmlFor={`containers_${index}_volume_mounts_${name}_read_only`}>
+                  <Space>
+                    <Form.Item name={[name, 'read_only']} valuePropName="checked" noStyle>
+                      <Switch aria-label="只读挂载" />
+                    </Form.Item>
+                    <Button icon={<MinusCircleOutlined />} aria-label="取消挂载" onClick={() => remove(name)} />
+                  </Space>
                 </Form.Item>
-                <Button icon={<MinusCircleOutlined />} aria-label="取消挂载" onClick={() => remove(name)} />
-              </Space>
+              </div>
             ))}
             <Button icon={<PlusOutlined />} onClick={() => add()}>
               添加挂载路径
@@ -55,7 +59,7 @@ export default function DeploymentContainerFields({ index, existing }: { index: 
         健康检查
       </Divider>
       {['liveness', 'readiness'].map((kind) => (
-        <Space wrap key={kind} align="baseline">
+        <div className="kp-probe-fields" key={kind}>
           <Form.Item
             name={[index, kind + '_probe_enabled']}
             label={kind === 'liveness' ? '存活探针' : '就绪探针'}
@@ -104,7 +108,7 @@ export default function DeploymentContainerFields({ index, existing }: { index: 
               )
             }}
           </Form.Item>
-        </Space>
+        </div>
       ))}
     </>
   )

@@ -22,8 +22,10 @@ func TestRequiredLevelMapping(t *testing.T) {
 	if RequiredLevel("view") != "read" {
 		t.Fatalf("view => read")
 	}
-	if RequiredLevel("exec") != "write" {
-		t.Fatalf("exec => write")
+	for _, action := range []string{"exec", "view_data"} {
+		if RequiredLevel(action) != "write" {
+			t.Fatalf("%s => write", action)
+		}
 	}
 	if RequiredLevel("admin") != "admin" {
 		t.Fatalf("admin => admin")

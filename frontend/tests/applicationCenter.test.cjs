@@ -81,6 +81,23 @@ test('uninstall preview excludes shared resources, credentials and every data vo
   assert.deepEqual([...logic.related(app)], ['services/web/123'])
   assert.equal(logic.related({ ...app, managed: false }).length, 0)
 })
+test('service advice reflects creation rights and unavailable lists do not imply a missing service', () => {
+  assert.match(logic.findings(example, false)[0].next, /联系有权限的人员/)
+  assert.match(logic.findings(example, true)[0].next, /请添加服务/)
+  assert.equal(logic.findings({ ...example, services: undefined }, false).length, 0)
+})
+test('uninstall needs a complete inventory and permissions for the managed resources only', () => {
+  const app = { ...example, managed: true, policies: [],
+    services: [{ name: 'web', uid: 'u', managed: true }],
+    domains: [{ ingress: 'shared', uid: 'i', managed: false }] }
+  const can = (resource, action) => action === 'delete' && ['deployments', 'services'].includes(resource)
+  assert.equal(logic.canUninstall(app, can), true)
+  for (const list of ['domains', 'services', 'policies'])
+    assert.equal(logic.canUninstall({ ...app, [list]: undefined }, can), false, list)
+  assert.equal(logic.canUninstall({ ...app, policies: [{ name: 'h', uid: 'x', managed: true }] }, can), false)
+  assert.equal(logic.canUninstall({ managed: false }, can), true)
+  assert.equal(logic.canUninstall({ managed: false }, () => false), false)
+})
 test('AI proposals include the exact scoped target and never auto-submit values', () => {
   const prompt = logic.contextPrompt({ cluster: 7, ns: 'qa' }, 'shop', '排查异常')
   assert.match(prompt, /7.*qa.*shop/)

@@ -149,6 +149,50 @@ body {
   box-shadow: 2px 0 8px rgba(0, 0, 0, 0.15);
 }
 
+.kp-brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 64px;
+  color: white;
+  font-weight: 700;
+  border-bottom: 1px solid rgba(255,255,255,0.1);
+}
+
+.kp-resource-toolbar {
+  container: kp-resource-tools / inline-size;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.kp-resource-toolbar > h4.ant-typography {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.kp-resource-toolbar > .ant-space,
+.kp-resource-toolbar > .ant-space > .ant-space-item {
+  min-width: 0;
+  max-width: 100%;
+}
+
+@container kp-resource-tools (max-width: 510px) {
+  .kp-resource-toolbar > .ant-space {
+    width: 100%;
+  }
+  .kp-resource-toolbar > .ant-space > .ant-space-item:has(> .ant-select, > .ant-input-affix-wrapper) {
+    flex: 1 1 100%;
+  }
+  .kp-resource-toolbar .ant-space-item > :is(.ant-select, .ant-input-affix-wrapper) {
+    min-width: 100%;
+    max-width: 100%;
+  }
+}
+
 .page-container {
   padding: 24px;
   background: #f0f2f5;

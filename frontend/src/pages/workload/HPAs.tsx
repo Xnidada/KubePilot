@@ -1,72 +1,64 @@
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useState } from 'react'
 import {
-  Card, Table, Tag, Button, Space, Typography, Select, message, Popconfirm,
+  Alert, Card, Table, Tag, Button, Space, Typography, Select, message, Popconfirm,
   Modal, Form, Input, InputNumber
 } from 'antd'
 import {
   SyncOutlined, DeleteOutlined, PlusOutlined
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { getClusterList, Cluster } from '../../api/cluster'
-import { getNamespaceNames } from '../../api/workload'
+import { useAuthStore } from '../../stores/auth'
+import { useScopedWorkloadList } from './useScopedWorkloadList'
 import { getHPAs, createHPA, deleteHPA, HPA } from '../../api/workload'
 
 const { Title, Text } = Typography
 
 const HPAManagement: React.FC = () => {
-  const [hpas, setHpas] = useState<HPA[]>([])
-  const [loading, setLoading] = useState(false)
-  const [clusters, setClusters] = useState<Cluster[]>([])
-  const [selectedCluster, setSelectedCluster] = useState<number>(0)
-  const [namespaces, setNamespaces] = useState<string[]>([])
-  const [selectedNamespace, setSelectedNamespace] = useState<string>('')
+  const {
+    rows, loading, tableLocale, refresh, scopeKey, isCurrent, canView, canSelectNamespace, acceptsNamespace,
+    clusters, selectedCluster, selectedNamespace, namespaces, setSelectedCluster, setSelectedNamespace, label,
+  } = useScopedWorkloadList('hpas', getHPAs)
+  const canCreate = useAuthStore(s => s.hasPermission('hpas', 'create'))
+  const canDelete = useAuthStore(s => s.hasPermission('hpas', 'delete'))
   const [createModalVisible, setCreateModalVisible] = useState(false)
+  const [saving, setSaving] = useState(false)
   const [form] = Form.useForm()
 
-  useEffect(() => { fetchClusters() }, [])
-  useEffect(() => { if (selectedCluster) { fetchNamespaces(); fetchHPAs() } }, [selectedCluster, selectedNamespace])
+  useLayoutEffect(() => {
+    setCreateModalVisible(false)
+    setSaving(false)
+  }, [scopeKey])
 
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-      if (res.data?.length > 0) setSelectedCluster(res.data[0].id)
-    } catch (e) { console.error(e) }
-  }
-
-  const fetchNamespaces = async () => {
-    try {
-      const res = await getNamespaceNames(selectedCluster)
-      setNamespaces(res.data || [])
-    } catch (e) { console.error(e) }
-  }
-
-  const fetchHPAs = async () => {
-    setLoading(true)
-    try {
-      const res = await getHPAs(selectedCluster, selectedNamespace || undefined)
-      setHpas(res.data || [])
-    } catch (e) { console.error(e) }
-    finally { setLoading(false) }
-  }
-
-  const handleCreate = async (values: any) => {
+  const handleCreate = async (values: Parameters<typeof createHPA>[1]) => {
+    if (!canCreate || saving || !acceptsNamespace(values.namespace)) return
+    if ((values.min_replicas ?? 1) > values.max_replicas) {
+      message.warning('最大副本数不能小于最小副本数')
+      return
+    }
+    setSaving(true)
     try {
       await createHPA(selectedCluster, values)
+      if (!isCurrent()) return
       message.success('HPA 创建成功')
       setCreateModalVisible(false)
       form.resetFields()
-      fetchHPAs()
-    } catch (e) { message.error('创建失败') }
+      await refresh()
+    } catch {
+      // The request interceptor displays the server's error.
+    } finally {
+      if (isCurrent()) setSaving(false)
+    }
   }
 
   const handleDelete = async (record: HPA) => {
-    try {
-      await deleteHPA(selectedCluster, record.namespace, record.name)
-      message.success('HPA 删除成功')
-      fetchHPAs()
-    } catch (e) { console.error(e) }
+    if (!canDelete || !isCurrent()) return
+    await deleteHPA(selectedCluster, record.namespace, record.name)
+    if (!isCurrent()) return
+    message.success('HPA 删除成功')
+    await refresh()
   }
+
+  if (!canView) return <Alert type="info" showIcon message="当前角色没有查看 HPA 的权限。" />
 
   const columns: ColumnsType<HPA> = [
     { title: '名称', dataIndex: 'name', key: 'name' },
@@ -106,7 +98,7 @@ const HPAManagement: React.FC = () => {
     {
       title: '操作', key: 'action', width: 80,
       render: (_, record) => (
-        <Popconfirm title="确定删除此 HPA？" onConfirm={() => handleDelete(record)}>
+        <Popconfirm title="确定删除此 HPA？" description={`${label} / ${record.namespace} / ${record.name}`} onConfirm={() => handleDelete(record)}>
           <Button type="link" danger icon={<DeleteOutlined />} />
         </Popconfirm>
       ),
@@ -115,34 +107,33 @@ const HPAManagement: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div className="kp-resource-toolbar">
         <Title level={4}>HPA 自动伸缩</Title>
-        <Space>
-          <Select value={selectedCluster} onChange={setSelectedCluster} style={{ width: 200 }}
-            options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
-          <Select value={selectedNamespace} onChange={setSelectedNamespace} style={{ width: 150 }}
-            placeholder="所有命名空间" allowClear
-            options={namespaces.map(ns => ({ label: ns, value: ns }))} />
-          <Button icon={<SyncOutlined />} onClick={fetchHPAs}>刷新</Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setCreateModalVisible(true) }}>
+        <Space wrap>
+          <Select value={selectedCluster || undefined} onChange={setSelectedCluster} style={{ width: 200 }}
+            placeholder="选择集群" options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))} />
+          <Select value={selectedNamespace || undefined} onChange={setSelectedNamespace} style={{ width: 150 }}
+            placeholder="所有命名空间" allowClear options={namespaces.map(ns => ({ label: ns, value: ns }))} />
+          <Button disabled={!selectedCluster || !canView} icon={<SyncOutlined />} onClick={refresh}>刷新</Button>
+          {canCreate && <Button type="primary" disabled={!canSelectNamespace} icon={<PlusOutlined />} onClick={() => setCreateModalVisible(true)}>
             创建 HPA
-          </Button>
+          </Button>}
         </Space>
       </div>
 
       <Card>
-        <Table columns={columns} dataSource={hpas} rowKey={(r) => `${r.namespace}/${r.name}`} loading={loading} />
+        <Table scroll={{ x: 'max-content' }} columns={canDelete ? columns : columns.filter(c => c.key !== 'action')} dataSource={rows} rowKey={(r) => `${r.namespace}/${r.name}`} loading={loading} locale={tableLocale} />
       </Card>
 
-      <Modal title="创建 HPA" open={createModalVisible}
+      <Modal title="创建 HPA" open={canCreate && createModalVisible} confirmLoading={saving}
         onCancel={() => { setCreateModalVisible(false); form.resetFields() }}
         onOk={() => form.submit()} width={600}>
-        <Form form={form} layout="vertical" onFinish={handleCreate}>
+        <Form key={scopeKey} form={form} clearOnDestroy layout="vertical" initialValues={{ namespace: selectedNamespace || undefined }} onFinish={handleCreate}>
           <Form.Item name="name" label="名称" rules={[{ required: true }]}>
             <Input placeholder="HPA 名称" />
           </Form.Item>
           <Form.Item name="namespace" label="命名空间" rules={[{ required: true }]}>
-            <Select options={namespaces.map(ns => ({ label: ns, value: ns }))} />
+            <Select disabled={!!selectedNamespace} options={namespaces.map(ns => ({ label: ns, value: ns }))} />
           </Form.Item>
           <Form.Item name="target_kind" label="目标类型" initialValue="Deployment" rules={[{ required: true }]}>
             <Select options={[

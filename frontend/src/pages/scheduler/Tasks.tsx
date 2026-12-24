@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 import {
   Card,
   Table,
@@ -32,7 +32,10 @@ import {
   DeleteOutlined,
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { getClusterList, Cluster } from '../../api/cluster'
+import type { Cluster } from '../../api/cluster'
+import { getNamespaceNames } from '../../api/workload'
+import { useAuthStore } from '../../stores/auth'
+import { allClusters, clusterName } from '../apps/scope'
 import {
   listTasks,
   createTask,
@@ -56,8 +59,6 @@ const TASK_REFRESH_MS = 10000
 const YAML_TEMPLATES = {
   job: `# KubePilot 任务调度 - Job 模板
 name: my-task
-queue_id: 1
-cluster_id: 1
 priority: 100
 image: nginx:latest
 command: ["/bin/sh", "-c"]
@@ -66,13 +67,10 @@ cpu: "100m"
 memory: "128Mi"
 gpu: 0
 replicas: 1
-namespace: default
 timeout: 3600
 max_retry: 3`,
   gpu: `# KubePilot 任务调度 - GPU 训练任务模板
 name: training-task
-queue_id: 1
-cluster_id: 1
 priority: 200
 image: nvidia/cuda:11.8-base
 command: ["/bin/sh", "-c"]
@@ -82,7 +80,6 @@ memory: "4Gi"
 gpu: 1
 gpu_type: "nvidia.com/gpu"
 replicas: 1
-namespace: default
 timeout: 7200
 max_retry: 1`,
 }
@@ -129,7 +126,23 @@ const parseYAML = (yamlStr: string): any => {
   return result
 }
 
+// Kubernetes passes argv verbatim. A shell's -c consumes one script argument.
+function taskCommand(rawCommand?: string | string[], rawArgs?: string | string[]) {
+  const words = (text?: string) => text?.trim() ? text.trim().split(/\s+/) : []
+  const command = Array.isArray(rawCommand) ? rawCommand : words(rawCommand)
+  const shellScript = command.length === 2 && command[1] === '-c' &&
+    /(^|\/)(sh|bash|dash|ash|ksh|zsh)$/.test(command[0])
+  const args = Array.isArray(rawArgs) ? rawArgs : shellScript && rawArgs?.trim() ? [rawArgs] : words(rawArgs)
+  return { command, args }
+}
+
 const Tasks: React.FC = () => {
+  const account = useAuthStore(s => s.user?.id)
+  const canCreate = useAuthStore(s => s.hasPermission('scheduler', 'create'))
+  const canExecute = useAuthStore(s => s.hasPermission('scheduler', 'execute'))
+  const canDelete = useAuthStore(s => s.hasPermission('scheduler', 'delete'))
+  const canReadSpaces = useAuthStore(s => s.hasPermission('namespaces', 'view'))
+  const canViewJobs = useAuthStore(s => s.hasPermission('jobs', 'view'))
   const [tasks, setTasks] = useState<Task[]>([])
   const [queues, setQueues] = useState<TaskQueue[]>([])
   const [clusters, setClusters] = useState<Cluster[]>([])
@@ -137,59 +150,116 @@ const Tasks: React.FC = () => {
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
-  const [statusFilter, setStatusFilter] = useState<string>('')
+  const [statusFilter, setStatusFilter] = useState<string>()
   const [queueFilter, setQueueFilter] = useState<number | undefined>()
   const [createModalVisible, setCreateModalVisible] = useState(false)
   const [detailModalVisible, setDetailModalVisible] = useState(false)
   const [selectedTask, setSelectedTask] = useState<Task | null>(null)
   const [taskLogs, setTaskLogs] = useState<TaskLog[]>([])
-  const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([])
+  const [selectedTasks, setSelectedTasks] = useState<Task[]>([])
+  const selection = useRef<Task[] | null>(null)
+  const sequence = useRef(0)
   const [form] = Form.useForm()
+  const clusterId: number | undefined = Form.useWatch('cluster_id', form)
+  const queueId: number | undefined = Form.useWatch('queue_id', form)
+  const namespace: string | undefined = Form.useWatch('namespace', form)
+  const [spaces, setSpaces] = useState<{ id: number; names: string[] }>()
+  const names = spaces?.id === clusterId ? spaces?.names : undefined
+  const activeQueues = queues.filter(q => q.status === 'active')
 
   // YAML 模式状态
   const [createMode, setCreateMode] = useState<'form' | 'yaml'>('form')
-  const [yamlContent, setYamlContent] = useState(YAML_TEMPLATES.job)
+  const [yamlDraft, setYamlDraft] = useState<string>()
   const [yamlError, setYamlError] = useState<string>('')
-  const [selectedTemplate, setSelectedTemplate] = useState<string>('job')
+  const [selectedTemplate, setSelectedTemplate] = useState<keyof typeof YAML_TEMPLATES>('job')
+  const yamlContent = yamlDraft ?? [
+    `queue_id: ${queueId ?? ''}`,
+    `cluster_id: ${clusterId ?? ''}`,
+    `namespace: ${namespace ? JSON.stringify(namespace) : ''}`,
+    YAML_TEMPLATES[selectedTemplate],
+  ].join('\n')
   const [autoRefresh, setAutoRefresh] = useState(true)
 
+  const query = useMemo(() => ({ page, size: pageSize, queue_id: queueFilter, status: statusFilter }),
+    [page, pageSize, queueFilter, statusFilter])
+  const currentQuery = useRef<typeof query | null>(null)
+  useLayoutEffect(() => {
+    currentQuery.current = query
+    setSelectedTasks([])
+    setTasks([])
+    return () => {
+      currentQuery.current = null
+      sequence.current++
+    }
+  }, [query, account])
+  useLayoutEffect(() => {
+    selection.current = canDelete && !loading ? selectedTasks : null
+    return () => { selection.current = null }
+  }, [selectedTasks, canDelete, loading])
+
   const fetchTasks = useCallback(async () => {
+    if (currentQuery.current !== query) return
+    const request = ++sequence.current
     setLoading(true)
     try {
-      const res = await listTasks({
-        page,
-        size: pageSize,
-        queue_id: queueFilter,
-        status: statusFilter || undefined,
-      })
-      setTasks(res.data || [])
+      const res = await listTasks(query)
+      if (request !== sequence.current) return
+      const rows = res.data || []
+      setTasks(rows)
       setTotal(res.total || 0)
+      const lastPage = Math.max(1, Math.ceil((res.total || 0) / query.size))
+      if (query.page > lastPage) setPage(lastPage)
+      setSelectedTasks(previous => previous.filter(chosen =>
+        rows.some(row => row.id === chosen.id && row.task_id === chosen.task_id)))
     } catch (error) {
+      if (request !== sequence.current) return
+      setTasks([])
+      setTotal(0)
+      setSelectedTasks([])
       console.error('Failed to fetch tasks:', error)
     } finally {
-      setLoading(false)
+      if (request === sequence.current) setLoading(false)
     }
-  }, [page, pageSize, statusFilter, queueFilter])
+  }, [query])
 
   useEffect(() => {
-    fetchClusters()
     fetchQueues()
-  }, [])
+  }, [account])
 
   useEffect(() => {
     fetchTasks()
-  }, [fetchTasks])
+  }, [fetchTasks, account])
 
   useInterval(() => { fetchTasks() }, TASK_REFRESH_MS, autoRefresh)
 
-  const fetchClusters = async () => {
-    try {
-      const res = await getClusterList(1, 100)
-      setClusters(res.data || [])
-    } catch (error) {
-      console.error('Failed to fetch clusters:', error)
-    }
-  }
+  useEffect(() => {
+    if (!canCreate || !createModalVisible) return
+    let active = true
+    setClusters([])
+    allClusters().then(list => {
+      if (!active) return
+      setClusters(list)
+      if (list.length === 1) form.setFieldValue('cluster_id', list[0].id)
+    }).catch(() => { if (active) message.error('无法读取可用集群') })
+    return () => { active = false }
+  }, [account, form, canCreate, createModalVisible])
+
+  useEffect(() => {
+    setSpaces(undefined)
+    if (!createModalVisible || !canCreate || !canReadSpaces || !clusterId) return
+    let active = true
+    getNamespaceNames(clusterId).then(res => {
+      if (!active) return
+      const names = res.data || []
+      setSpaces({ id: clusterId, names })
+      if (names.length === 1) form.setFieldValue('namespace', names[0])
+    }).catch(() => {
+      if (!active) return
+      setSpaces({ id: clusterId, names: [] })
+      message.error('无法读取命名空间')
+    })
+    return () => { active = false }
+  }, [account, form, clusterId, canReadSpaces, canCreate, createModalVisible])
 
   const fetchQueues = async () => {
     try {
@@ -200,18 +270,41 @@ const Tasks: React.FC = () => {
     }
   }
 
+  const closeCreate = () => {
+    setCreateModalVisible(false)
+    form.resetFields()
+    setYamlDraft(undefined)
+    setSelectedTemplate('job')
+    setYamlError('')
+    setCreateMode('form')
+  }
+
+  // Both editors must send an explicit target. The scheduler defaults an
+  // omitted namespace to "default", which may not be one of this user's spaces.
+  const targetError = async (target: { cluster_id: number; queue_id: number; namespace?: string }) => {
+    if (!activeQueues.some(q => q.id === target.queue_id)) return '请选择可用队列'
+    if (!clusters.some(c => c.id === target.cluster_id)) return '请选择可用集群'
+    const ns = target.namespace
+    if (typeof ns !== 'string' || !ns.trim() || ns.trim() !== ns) return '请明确填写命名空间 namespace'
+    if (canReadSpaces) {
+      const available = target.cluster_id === clusterId ? names : (await getNamespaceNames(target.cluster_id)).data
+      if (!available?.includes(ns)) return '请选择当前集群已授权的命名空间'
+    }
+  }
+
   // 表单模式提交
   const handleFormSubmit = async (values: any) => {
+    if (!canCreate) return
     try {
+      const error = await targetError(values)
+      if (error) return message.warning(error)
       await createTask({
         ...values,
         task_type: 'job', // 默认为 Job 类型
-        command: values.command ? values.command.split(' ') : [],
-        args: values.args ? values.args.split(' ') : [],
+        ...taskCommand(values.command, values.args),
       })
       message.success('任务已提交')
-      setCreateModalVisible(false)
-      form.resetFields()
+      closeCreate()
       fetchTasks()
     } catch (error) {
       message.error('提交失败')
@@ -220,6 +313,7 @@ const Tasks: React.FC = () => {
 
   // YAML 模式提交
   const handleYamlSubmit = async () => {
+    if (!canCreate) return
     setYamlError('')
 
     try {
@@ -243,16 +337,10 @@ const Tasks: React.FC = () => {
         setYamlError('缺少必填字段: image')
         return
       }
-
-      // 处理命令和参数
-      let command = parsed.command
-      let args = parsed.args
-
-      if (typeof command === 'string') {
-        command = command.split(' ')
-      }
-      if (typeof args === 'string') {
-        args = args.split(' ')
+      const error = await targetError(parsed)
+      if (error) {
+        setYamlError(error)
+        return
       }
 
       await createTask({
@@ -262,23 +350,21 @@ const Tasks: React.FC = () => {
         task_type: 'job', // 默认为 Job 类型
         priority: parsed.priority || 0,
         image: parsed.image,
-        command: command || [],
-        args: args || [],
+        ...taskCommand(parsed.command, parsed.args),
         cpu: parsed.cpu || '100m',
         memory: parsed.memory || '128Mi',
         gpu: parsed.gpu || 0,
         gpu_type: parsed.gpu_type || '',
         replicas: parsed.replicas || 1,
         min_replicas: parsed.min_replicas || 1,
-        namespace: parsed.namespace || 'default',
+        namespace: parsed.namespace,
         timeout: parsed.timeout || 3600,
         max_retry: parsed.max_retry || 3,
         env_vars: parsed.env_vars,
       })
 
       message.success('任务已提交')
-      setCreateModalVisible(false)
-      setYamlContent(YAML_TEMPLATES.job)
+      closeCreate()
       fetchTasks()
     } catch (error: any) {
       setYamlError(error.message || '提交失败')
@@ -292,9 +378,9 @@ const Tasks: React.FC = () => {
   }
 
   // 切换模板
-  const handleTemplateChange = (template: string) => {
+  const handleTemplateChange = (template: keyof typeof YAML_TEMPLATES) => {
     setSelectedTemplate(template)
-    setYamlContent(YAML_TEMPLATES[template as keyof typeof YAML_TEMPLATES] || YAML_TEMPLATES.job)
+    setYamlDraft(undefined)
     setYamlError('')
   }
 
@@ -341,26 +427,37 @@ const Tasks: React.FC = () => {
   }
 
   const handleBatchDelete = () => {
-    if (selectedRowKeys.length === 0) {
-      message.warning('请先选择要删除的任务')
-      return
-    }
+    const current = () => selection.current === selectedTasks
+    if (!current() || !selectedTasks.length) return
     Modal.confirm({
       title: '批量删除',
-      content: `确定要删除选中的 ${selectedRowKeys.length} 个任务吗？`,
+      content: <div>
+        确定要删除当前页选中的 {selectedTasks.length} 个任务吗？
+        {selectedTasks.map(task => <p key={task.id}>{task.namespace} / {task.name} · {task.task_id}</p>)}
+      </div>,
       okText: '删除',
       okType: 'danger',
       onOk: async () => {
-        let success = 0
-        for (const key of selectedRowKeys) {
-          try {
-            await deleteTask(Number(key))
-            success++
-          } catch (e) { /* ignore */ }
+        if (!current()) {
+          message.warning('任务列表或选择已变化，请重新确认')
+          return
         }
-        message.success(`成功删除 ${success} 个任务`)
-        setSelectedRowKeys([])
-        fetchTasks()
+        let success = 0
+        let failed = 0
+        for (const task of selectedTasks) {
+          if (!current()) break
+          try {
+            await deleteTask(task.id)
+            success++
+          } catch { failed++ }
+        }
+        const skipped = selectedTasks.length - success - failed
+        if (failed || skipped) message.warning(`已删除 ${success} 项，失败 ${failed} 项，未操作 ${skipped} 项`)
+        else message.success(`成功删除 ${success} 个任务`)
+        if (current()) {
+          setSelectedTasks([])
+          void fetchTasks()
+        }
       },
     })
   }
@@ -459,7 +556,7 @@ const Tasks: React.FC = () => {
               onClick={() => handleViewDetail(record)}
             />
           </Tooltip>
-          {(record.status === 'pending' || record.status === 'queued' || record.status === 'running') && (
+          {canExecute && (record.status === 'pending' || record.status === 'queued' || record.status === 'running') && (
             <Tooltip title="取消">
               <Button
                 type="link"
@@ -469,7 +566,7 @@ const Tasks: React.FC = () => {
               />
             </Tooltip>
           )}
-          {(record.status === 'failed' || record.status === 'cancelled') && (
+          {canExecute && record.retry_count < record.max_retry && (record.status === 'failed' || record.status === 'cancelled') && (
             <Tooltip title="重试">
               <Button
                 type="link"
@@ -478,14 +575,14 @@ const Tasks: React.FC = () => {
               />
             </Tooltip>
           )}
-          <Tooltip title="删除">
+          {canDelete && <Tooltip title="删除">
             <Button
               type="link"
               danger
               icon={<DeleteOutlined />}
               onClick={() => handleDelete(record.id)}
             />
-          </Tooltip>
+          </Tooltip>}
         </Space>
       ),
     },
@@ -493,15 +590,15 @@ const Tasks: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div className="kp-resource-toolbar">
         <Title level={4}>任务管理</Title>
-        <Space>
+        <Space wrap>
           <Select
             placeholder="队列筛选"
             allowClear
             style={{ width: 150 }}
             value={queueFilter}
-            onChange={setQueueFilter}
+            onChange={value => { setQueueFilter(value); setPage(1) }}
             options={queues.map(q => ({ label: q.display_name || q.name, value: q.id }))}
           />
           <Select
@@ -509,7 +606,7 @@ const Tasks: React.FC = () => {
             allowClear
             style={{ width: 120 }}
             value={statusFilter}
-            onChange={setStatusFilter}
+            onChange={value => { setStatusFilter(value); setPage(1) }}
             options={[
               { label: '等待中', value: 'pending' },
               { label: '队列中', value: 'queued' },
@@ -526,21 +623,21 @@ const Tasks: React.FC = () => {
           <Button icon={<SyncOutlined />} onClick={fetchTasks}>
             刷新
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalVisible(true)}>
+          {canCreate && <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalVisible(true)}>
             提交任务
-          </Button>
+          </Button>}
         </Space>
       </div>
 
       <ModuleHealthAlert module="scheduler" title="调度模块异常" />
 
       {/* 批量操作栏 */}
-      {selectedRowKeys.length > 0 && (
+      {canDelete && selectedTasks.length > 0 && (
         <Card style={{ marginBottom: 16 }}>
-          <Space>
-            <Text strong>已选择 {selectedRowKeys.length} 项</Text>
-            <Button danger icon={<DeleteOutlined />} onClick={handleBatchDelete}>批量删除</Button>
-            <Button type="link" onClick={() => setSelectedRowKeys([])}>取消选择</Button>
+          <Space wrap>
+            <Text strong>已选择 {selectedTasks.length} 项</Text>
+            <Button disabled={loading} danger icon={<DeleteOutlined />} onClick={handleBatchDelete}>批量删除</Button>
+            <Button type="link" onClick={() => setSelectedTasks([])}>取消选择</Button>
           </Space>
         </Card>
       )}
@@ -551,10 +648,11 @@ const Tasks: React.FC = () => {
           dataSource={tasks}
           rowKey="id"
           loading={loading}
-          rowSelection={{
-            selectedRowKeys,
-            onChange: (keys) => setSelectedRowKeys(keys),
-          }}
+          scroll={{ x: 'max-content' }}
+          rowSelection={canDelete ? {
+            selectedRowKeys: selectedTasks.map(task => task.id),
+            onChange: keys => setSelectedTasks(tasks.filter(task => keys.includes(task.id))),
+          } : undefined}
           pagination={{
             current: page,
             pageSize: pageSize,
@@ -600,26 +698,23 @@ const Tasks: React.FC = () => {
             />
           </div>
         }
-        open={createModalVisible}
-        onCancel={() => {
-          setCreateModalVisible(false)
-          form.resetFields()
-          setYamlError('')
-        }}
+        open={canCreate && createModalVisible}
+        onCancel={closeCreate}
         onOk={() => createMode === 'form' ? form.submit() : handleYamlSubmit()}
         width={800}
         okText={createMode === 'form' ? '提交' : '解析并提交'}
       >
         {/* 基础模式 */}
-        {createMode === 'form' && (
-          <Form form={form} layout="vertical" onFinish={handleFormSubmit}>
+        <div hidden={createMode !== 'form'}>
+          <Form form={form} layout="vertical" onFinish={handleFormSubmit}
+            initialValues={{ queue_id: activeQueues.length === 1 ? activeQueues[0].id : undefined }}>
             <Form.Item name="name" label="任务名称" rules={[{ required: true }]}>
               <Input placeholder="输入任务名称" />
             </Form.Item>
             <Form.Item name="queue_id" label="队列" rules={[{ required: true }]}>
               <Select
                 placeholder="选择队列"
-                options={queues.filter(q => q.status === 'active').map(q => ({
+                options={activeQueues.map(q => ({
                   label: `${q.display_name || q.name} (${q.policy})`,
                   value: q.id,
                 }))}
@@ -628,8 +723,21 @@ const Tasks: React.FC = () => {
             <Form.Item name="cluster_id" label="集群" rules={[{ required: true }]}>
               <Select
                 placeholder="选择集群"
-                options={clusters.map(c => ({ label: c.display_name || c.name, value: c.id }))}
+                onChange={() => form.setFieldValue('namespace', undefined)}
+                options={clusters.map(c => ({ label: clusterName(c), value: c.id }))}
               />
+            </Form.Item>
+            <Form.Item name="namespace" label="命名空间" rules={[{ required: true, message: '请选择命名空间' }]}>
+              {canReadSpaces ? (
+                <Select
+                  showSearch
+                  optionFilterProp="label"
+                  placeholder={!clusterId ? '请先选择集群' : names?.length === 0 ? '没有可用的命名空间' : '选择命名空间'}
+                  disabled={!clusterId || !names?.length}
+                  loading={!!clusterId && !names}
+                  options={names?.map(value => ({ label: value, value }))}
+                />
+              ) : <Input disabled={!clusterId} placeholder="输入已授权的命名空间" />}
             </Form.Item>
             <Form.Item name="image" label="镜像" rules={[{ required: true }]}>
               <Input placeholder="例如: nginx:latest" />
@@ -637,10 +745,10 @@ const Tasks: React.FC = () => {
             <Form.Item name="command" label="命令">
               <Input placeholder="例如: /bin/sh -c" />
             </Form.Item>
-            <Form.Item name="args" label="参数">
+            <Form.Item name="args" label="参数" extra="使用 /bin/sh -c 时整段作为脚本传入。其他命令按空白分隔参数，含空格的参数可在 YAML 模式使用数组。">
               <TextArea rows={2} placeholder="例如: echo hello" />
             </Form.Item>
-            <Space style={{ width: '100%' }}>
+            <Space wrap style={{ width: '100%' }}>
               <Form.Item name="cpu" label="CPU" initialValue="100m">
                 <Input placeholder="100m" style={{ width: 120 }} />
               </Form.Item>
@@ -654,17 +762,14 @@ const Tasks: React.FC = () => {
                 <InputNumber min={0} max={1000} style={{ width: 100 }} />
               </Form.Item>
             </Space>
-            <Form.Item name="namespace" label="命名空间" initialValue="default">
-              <Input placeholder="default" />
-            </Form.Item>
           </Form>
-        )}
+        </div>
 
         {/* YAML 模式 */}
         {createMode === 'yaml' && (
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12 }}>
-              <Space>
+              <Space wrap>
                 <Text strong>模板:</Text>
                 <Select
                   value={selectedTemplate}
@@ -685,7 +790,7 @@ const Tasks: React.FC = () => {
               <TextArea
                 value={yamlContent}
                 onChange={(e) => {
-                  setYamlContent(e.target.value)
+                  setYamlDraft(e.target.value)
                   setYamlError('')
                 }}
                 rows={20}
@@ -717,7 +822,8 @@ const Tasks: React.FC = () => {
               message="YAML 模式说明"
               description={
                 <ul style={{ margin: 0, paddingLeft: 20 }}>
-                  <li>必填字段: name, queue_id, cluster_id, image</li>
+                  <li>必填字段: name, queue_id, cluster_id, namespace, image</li>
+                  <li>可先在基础模式选择队列、集群和命名空间，再切到 YAML 模式填写模板。</li>
                   <li>command 和 args 支持数组格式: ["/bin/sh", "-c"]</li>
                   <li>支持注释（以 # 开头）</li>
                   <li>可使用模板快速开始</li>
@@ -759,14 +865,16 @@ const Tasks: React.FC = () => {
                 {selectedTask.k8s_job_name ? (
                   <Space>
                     <Tag color="blue">{selectedTask.k8s_job_name}</Tag>
-                    <Button
+                    {canViewJobs && <Button
                       type="link"
                       size="small"
                       icon={<EyeOutlined />}
-                      onClick={() => window.open(`/workloads/jobs?name=${selectedTask.k8s_job_name}`, '_blank')}
+                      onClick={() => window.open('/workloads/jobs?' + new URLSearchParams({
+                        cluster: String(selectedTask.cluster_id), ns: selectedTask.namespace, name: selectedTask.k8s_job_name,
+                      }), '_blank')}
                     >
                       查看 K8S Job
-                    </Button>
+                    </Button>}
                   </Space>
                 ) : '-'}
               </Descriptions.Item>

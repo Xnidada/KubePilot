@@ -33,12 +33,16 @@ import {
 } from '../../api/scheduler'
 import { useInterval } from '../../hooks/useInterval'
 import { ModuleHealthAlert } from '../../components/ModuleHealthAlert'
+import { useAuthStore } from '../../stores/auth'
 
 const { Title, Text } = Typography
 
 const QUEUE_REFRESH_MS = 10000
 
 const Queues: React.FC = () => {
+  const canCreate = useAuthStore(s => s.hasPermission('scheduler', 'create'))
+  const canEdit = useAuthStore(s => s.hasPermission('scheduler', 'edit'))
+  const canDelete = useAuthStore(s => s.hasPermission('scheduler', 'delete'))
   const [queues, setQueues] = useState<TaskQueue[]>([])
   const [loading, setLoading] = useState(false)
   const [modalVisible, setModalVisible] = useState(false)
@@ -84,6 +88,7 @@ const Queues: React.FC = () => {
   }
 
   const handleSubmit = async (values: any) => {
+    if (editingQueue ? !canEdit : !canCreate) return
     try {
       if (editingQueue) {
         await updateQueue(editingQueue.id, values)
@@ -101,6 +106,7 @@ const Queues: React.FC = () => {
   }
 
   const handleDelete = async (id: number) => {
+    if (!canDelete) return
     try {
       await deleteQueue(id)
       message.success('队列已删除')
@@ -175,7 +181,8 @@ const Queues: React.FC = () => {
       title: '使用率',
       key: 'usage',
       render: (_, record) => {
-        const usage = record.max_tasks > 0 ? Math.round((record.running_tasks / record.max_tasks) * 100) : 0
+        const active = record.running_tasks + record.pending_tasks
+        const usage = record.max_tasks > 0 ? Math.round((active / record.max_tasks) * 100) : 0
         return (
           <Progress
             percent={usage}
@@ -207,17 +214,18 @@ const Queues: React.FC = () => {
       width: 120,
       render: (_, record) => (
         <Space size="small">
-          <Tooltip title="编辑">
+          {canEdit && <Tooltip title="编辑">
             <Button type="link" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
-          </Tooltip>
-          <Popconfirm
-            title="确定删除此队列？"
+          </Tooltip>}
+          {canDelete && <Popconfirm
+            title={`确定删除队列 ${record.name}？`}
+            disabled={record.running_tasks + record.pending_tasks > 0}
             onConfirm={() => handleDelete(record.id)}
           >
-            <Tooltip title="删除">
-              <Button type="link" danger icon={<DeleteOutlined />} />
+            <Tooltip title={record.running_tasks + record.pending_tasks > 0 ? '仍有运行或等待中的任务' : '删除'}>
+              <Button disabled={record.running_tasks + record.pending_tasks > 0} type="link" danger icon={<DeleteOutlined />} />
             </Tooltip>
-          </Popconfirm>
+          </Popconfirm>}
         </Space>
       ),
     },
@@ -225,9 +233,9 @@ const Queues: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div className="kp-resource-toolbar">
         <Title level={4}>队列管理</Title>
-        <Space>
+        <Space wrap>
           <Space size={6}>
             <Text type="secondary" style={{ fontSize: 12 }}>自动刷新</Text>
             <Switch size="small" checked={autoRefresh} onChange={setAutoRefresh} />
@@ -235,9 +243,9 @@ const Queues: React.FC = () => {
           <Button icon={<SyncOutlined />} onClick={() => fetchQueues()}>
             刷新
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>
+          {canCreate && <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>
             创建队列
-          </Button>
+          </Button>}
         </Space>
       </div>
 
@@ -249,12 +257,15 @@ const Queues: React.FC = () => {
       />
 
       <Card>
-        <Table columns={columns} dataSource={queues} rowKey="id" loading={loading} />
+        <Table
+          columns={canEdit || canDelete ? columns : columns.filter(col => col.key !== 'action')}
+          dataSource={queues} rowKey="id" loading={loading} scroll={{ x: 'max-content' }}
+        />
       </Card>
 
       <Modal
         title={editingQueue ? '编辑队列' : '创建队列'}
-        open={modalVisible}
+        open={modalVisible && (editingQueue ? canEdit : canCreate)}
         onCancel={() => {
           setModalVisible(false)
           form.resetFields()
@@ -272,7 +283,7 @@ const Queues: React.FC = () => {
           <Form.Item name="description" label="描述">
             <Input.TextArea placeholder="输入队列描述" />
           </Form.Item>
-          <Space>
+          <Space wrap>
             <Form.Item name="priority" label="优先级">
               <InputNumber min={0} max={1000} style={{ width: 100 }} />
             </Form.Item>
@@ -283,7 +294,7 @@ const Queues: React.FC = () => {
               <InputNumber min={1} style={{ width: 100 }} />
             </Form.Item>
           </Space>
-          <Space>
+          <Space wrap>
             <Form.Item name="max_cpu" label="最大 CPU">
               <Input placeholder="例如: 8" style={{ width: 120 }} />
             </Form.Item>
